@@ -4,9 +4,17 @@ import {
   ArgumentsHost,
   HttpException,
   HttpStatus,
+  Optional,
 } from '@nestjs/common';
 import { ThrottlerException } from '@nestjs/throttler';
-import { Response } from 'express';
+import { Request, Response } from 'express';
+import { AppLoggerService } from '../logger/app-logger.service';
+
+interface RequestWithUser extends Request {
+  user?: {
+    id?: string;
+  };
+}
 
 interface StructuredErrorResponse {
   readonly code?: string;
@@ -15,8 +23,14 @@ interface StructuredErrorResponse {
 
 @Catch()
 export class HttpExceptionFilter implements ExceptionFilter {
+  constructor(@Optional() private readonly appLogger?: AppLoggerService) {}
+
   catch(exception: unknown, host: ArgumentsHost): void {
     const ctx = host.switchToHttp();
+    const request =
+      typeof ctx.getRequest === 'function'
+        ? ctx.getRequest<RequestWithUser>()
+        : undefined;
     const response = ctx.getResponse<Response>();
 
     let status = HttpStatus.INTERNAL_SERVER_ERROR;
@@ -76,6 +90,30 @@ export class HttpExceptionFilter implements ExceptionFilter {
       }
     } else if (exception instanceof Error) {
       errorMessage = exception.message;
+    }
+
+    const ip = request?.ip ?? request?.socket?.remoteAddress;
+    const userId = request?.user?.id;
+    const method = request?.method ?? 'UNKNOWN';
+    const url = request?.originalUrl ?? request?.url ?? 'UNKNOWN';
+
+    const numericStatus: number = status;
+    if (numericStatus >= 500) {
+      this.appLogger?.error('HTTP_INTERNAL_ERROR', errorMessage, exception, {
+        context: 'HttpExceptionFilter',
+        ip,
+        userId,
+        errorCode,
+        metadata: { method, url, status: numericStatus },
+      });
+    } else if (numericStatus >= 400) {
+      this.appLogger?.warn('HTTP_CLIENT_ERROR', errorMessage, {
+        context: 'HttpExceptionFilter',
+        ip,
+        userId,
+        errorCode,
+        metadata: { method, url, status: numericStatus },
+      });
     }
 
     response.status(status).json({

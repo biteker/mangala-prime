@@ -8,10 +8,12 @@ import {
   Param,
   Query,
   Req,
+  Optional,
 } from '@nestjs/common';
 import { Roles } from '../common/guards/roles.guard';
 import type { AuthenticatedRequest } from '../auth/auth.controller';
 import { AdminService } from './admin.service';
+import { AppLoggerService } from '../common/logger/app-logger.service';
 import {
   CreateSchoolIpDto,
   UpdateSchoolIpDto,
@@ -32,12 +34,16 @@ import type {
   AdminBulkCreateResult,
   AdminResetEloResult,
   TournamentSummary,
+  AdminLogsResponse,
 } from '@mangala/shared';
 
 @Controller('admin')
 @Roles('ADMIN')
 export class AdminController {
-  constructor(private readonly adminService: AdminService) {}
+  constructor(
+    private readonly adminService: AdminService,
+    @Optional() private readonly appLogger?: AppLoggerService,
+  ) {}
 
   private extractClientIp(req: AuthenticatedRequest): string {
     const forwarded = req.headers['x-forwarded-for'];
@@ -153,5 +159,29 @@ export class AdminController {
     @Param('id') id: string,
   ): Promise<{ deleted: boolean }> {
     return this.adminService.deleteTournament(id);
+  }
+
+  @Get('logs')
+  getLogs(
+    @Query('level') level?: string,
+    @Query('search') search?: string,
+    @Query('limit') limit?: string,
+  ): AdminLogsResponse {
+    if (!this.appLogger) {
+      return { items: [], totalBuffered: 0 };
+    }
+    const parsedLevel =
+      level === 'WARN' || level === 'ERROR' ? level : undefined;
+    const parsedLimit = limit ? Number.parseInt(limit, 10) : undefined;
+    return this.appLogger.getRecentLogs({
+      level: parsedLevel,
+      search,
+      limit: Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+    });
+  }
+
+  @Delete('logs')
+  clearLogs(): { cleared: number } {
+    return this.appLogger?.clearBuffer() ?? { cleared: 0 };
   }
 }

@@ -236,6 +236,15 @@ describe('GameGateway', () => {
         newBoard: [4, 4, 0],
         nextPlayerId: 'user-2',
         gameOver: false,
+        seq: 1,
+        lastMove: {
+          pitIndex: 2,
+          stoneCount: 4,
+          player: 0,
+          extraTurn: true,
+        },
+        player1Id: 'user-1',
+        player2Id: 'user-2',
       });
 
       // Act
@@ -247,9 +256,19 @@ describe('GameGateway', () => {
       // Assert
       expect(mockServer.to).toHaveBeenCalledWith(payload.matchId);
       expect(mockServer.emit).toHaveBeenCalledWith('game:state_update', {
+        matchId: payload.matchId,
         board: [4, 4, 0],
         nextPlayerId: 'user-2',
         turnTimeLeft: 15,
+        player1Id: 'user-1',
+        player2Id: 'user-2',
+        seq: 1,
+        lastMove: {
+          pitIndex: 2,
+          stoneCount: 4,
+          player: 0,
+          extraTurn: true,
+        },
       });
     });
 
@@ -307,6 +326,7 @@ describe('GameGateway', () => {
         board: [4, 4, 4],
         currentPlayer: 0,
         turnTimeLeft: 10,
+        seq: 3,
       });
 
       // Act
@@ -331,6 +351,9 @@ describe('GameGateway', () => {
         matchId: 'match-123',
         opponentUsername: 'user2',
         yourColor: 0,
+        player1Id: 'user-1',
+        player2Id: 'user-2',
+        seq: 3,
       });
     });
   });
@@ -345,11 +368,18 @@ describe('GameGateway', () => {
         to: jest.fn().mockReturnThis(),
         emit: jest.fn(),
       };
+      mockGameService.getRoom.mockReturnValue({
+        matchId: 'match-123',
+        player1Id: 'user-1',
+        player2Id: 'user-2',
+        p1ChatEnabled: true,
+        p2ChatEnabled: true,
+      });
     });
 
-    it('should_forward_chat_toggle_to_opponent', () => {
+    it('should_forward_chat_toggle_to_opponent', async () => {
       // Act
-      gateway.handleChatToggle(
+      await gateway.handleChatToggle(
         mockSocket as unknown as AuthenticatedGameSocket,
         {
           matchId: 'match-123',
@@ -370,9 +400,9 @@ describe('GameGateway', () => {
       });
     });
 
-    it('should_sanitize_and_forward_chat_message', () => {
+    it('should_sanitize_and_forward_chat_message', async () => {
       // Act
-      gateway.handleChatMessage(
+      await gateway.handleChatMessage(
         mockSocket as unknown as AuthenticatedGameSocket,
         {
           matchId: 'match-123',
@@ -389,6 +419,26 @@ describe('GameGateway', () => {
           '&lt;script&gt;alert(&quot;xss&quot;)&lt;&#x2F;script&gt;hello',
         type: 'text',
       });
+    });
+
+    it('should_ignore_chat_message_from_non_participant', async () => {
+      const outsiderSocket: MockGameSocket = {
+        id: 'socket-outsider',
+        data: { userId: 'outsider-1', username: 'outsider' },
+        to: jest.fn().mockReturnThis(),
+        emit: jest.fn(),
+      };
+
+      await gateway.handleChatMessage(
+        outsiderSocket as unknown as AuthenticatedGameSocket,
+        {
+          matchId: 'match-123',
+          message: 'spam',
+          type: 'text',
+        },
+      );
+
+      expect(outsiderSocket.to).not.toHaveBeenCalled();
     });
   });
 
@@ -530,6 +580,8 @@ describe('GameGateway', () => {
         turnTimeLeft: 45,
         p1ChatEnabled: true,
         p2ChatEnabled: true,
+        seq: 2,
+        lastMove: null,
       });
 
       // Act
@@ -549,12 +601,20 @@ describe('GameGateway', () => {
         matchId: 'match-race',
         opponentUsername: 'PlayerOne',
         yourColor: 1,
+        player1Id: 'user-1',
+        player2Id: 'user-2',
+        seq: 2,
       });
       expect(socketToMock).toHaveBeenCalledWith('match-race');
       expect(roomEmitMock).toHaveBeenCalledWith('game:state_update', {
+        matchId: 'match-race',
         board: [4, 4, 4, 4, 4, 4, 0, 4, 4, 4, 4, 4, 4, 0],
         nextPlayerId: 'user-1',
         turnTimeLeft: 45,
+        player1Id: 'user-1',
+        player2Id: 'user-2',
+        seq: 2,
+        lastMove: null,
       });
     });
   });

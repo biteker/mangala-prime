@@ -118,10 +118,20 @@ describe('useGameStore (Local PvP)', () => {
     expect(useGameStore.getState().currentPlayerId).toBe('p1');
   });
 
-  it('should_preserve_set_1_status_on_tournament_next_set_and_advance_to_set_2_on_connect', () => {
+  it('should_advance_synchronously_on_tournament_next_set_and_reuse_connected_socket', () => {
     // Arrange
-    useAuthStore.setState({ accessToken: 'test-token' });
+    useAuthStore.setState({
+      accessToken: 'test-token',
+      user: { id: 'u-me', username: 'me', role: 'STUDENT', elo: 1000, totalMatches: 0, wins: 0, losses: 0 },
+    });
     useGameStore.getState().connectGame('match-set-1');
+    const socket = useGameStore.getState().socket as unknown as {
+      connected: boolean;
+      disconnect: ReturnType<typeof vi.fn>;
+      emit: ReturnType<typeof vi.fn>;
+    };
+    socket.connected = true;
+
     useGameStore.setState({
       tournamentId: 't-1',
       tournamentSetNumber: 1,
@@ -138,28 +148,84 @@ describe('useGameStore (Local PvP)', () => {
       tournamentId: 't-1',
       setNumber: 2,
       setsPerMatch: 2,
+      player1Id: 'u-opp',
+      player2Id: 'u-me',
     });
-    expect(useGameStore.getState().nextTournamentMatchId).toBeNull();
+    expect(useGameStore.getState().matchId).toBe('match-set-1');
 
-    // Act — 1. set bittiğinde 2. set bilgisi gelir; ancak aktif ekran hâlâ 1. set olarak kalmalı
+    // Act — Sunucu 5. sn'de game:tournament_next_set yayınladığında soket koparılmadan 2. sete geçilmeli
     nextSetHandler?.({
       oldMatchId: 'match-set-1',
       newMatchId: 'match-set-2',
       tournamentId: 't-1',
       setNumber: 2,
       setsPerMatch: 2,
+      player1Id: 'u-opp',
+      player2Id: 'u-me',
     });
 
-    expect(useGameStore.getState().tournamentSetNumber).toBe(1);
-    expect(useGameStore.getState().nextTournamentMatchId).toBe('match-set-2');
-
-    // Act — 2. sete gerçekten geçildiğinde set numarası 2 olmalı
-    useGameStore.getState().connectGame('match-set-2');
     const state = useGameStore.getState();
+    expect(socket.disconnect).not.toHaveBeenCalled();
+    expect(socket.emit).toHaveBeenCalledWith('game:reconnect', {
+      matchId: 'match-set-2',
+    });
     expect(state.matchId).toBe('match-set-2');
     expect(state.tournamentId).toBe('t-1');
     expect(state.tournamentSetNumber).toBe(2);
     expect(state.tournamentSetsPerMatch).toBe(2);
+    expect(state.yourColor).toBe(1);
     expect(state.nextTournamentMatchId).toBeNull();
+  });
+
+  it('should_not_set_lastMoveInfo_on_reconnect_ack_and_should_set_on_seq_increase', () => {
+    useAuthStore.setState({
+      accessToken: 'test-token',
+      user: { id: 'u-1', username: 'p1', role: 'STUDENT', elo: 1000, totalMatches: 0, wins: 0, losses: 0 },
+    });
+    useGameStore.getState().connectGame('match-seq');
+
+    const reconnectAckHandler = socketHandlers.get('game:reconnect_ack');
+    const stateUpdateHandler = socketHandlers.get('game:state_update');
+
+    reconnectAckHandler?.({
+      matchId: 'match-seq',
+      board: [4, 4, 4, 4, 4, 4, 0, 4, 4, 4, 4, 4, 4, 0],
+      nextPlayerId: 'u-1',
+      turnTimeLeft: 59,
+      opponentUsername: 'p2',
+      yourColor: 0,
+      player1Id: 'u-1',
+      player2Id: 'u-2',
+      seq: 0,
+    });
+
+    expect(useGameStore.getState().lastMoveInfo).toBeNull();
+    expect(useGameStore.getState().serverSeq).toBe(0);
+
+    stateUpdateHandler?.({
+      matchId: 'match-seq',
+      board: [4, 4, 4, 0, 5, 5, 1, 5, 4, 4, 4, 4, 4, 0],
+      nextPlayerId: 'u-1',
+      turnTimeLeft: 59,
+      player1Id: 'u-1',
+      player2Id: 'u-2',
+      seq: 1,
+      lastMove: {
+        pitIndex: 3,
+        stoneCount: 4,
+        player: 0,
+        extraTurn: true,
+      },
+    });
+
+    expect(useGameStore.getState().serverSeq).toBe(1);
+    expect(useGameStore.getState().lastMoveInfo).toEqual({
+      pitIndex: 3,
+      stoneCount: 4,
+      player: 0,
+      extraTurn: true,
+      nextBoard: [4, 4, 4, 0, 5, 5, 1, 5, 4, 4, 4, 4, 4, 0],
+      seq: 1,
+    });
   });
 });

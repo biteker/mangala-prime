@@ -1,4 +1,4 @@
-import { UseFilters } from '@nestjs/common';
+import { Optional, UseFilters } from '@nestjs/common';
 import {
   WebSocketGateway,
   WebSocketServer,
@@ -14,6 +14,9 @@ import { JwtService } from '@nestjs/jwt';
 import type { TournamentWatchPayload } from '@mangala/shared';
 import { TournamentService } from './tournament.service';
 import { WsExceptionFilter } from '../common/filters/ws-exception.filter';
+import { SlidingWindowLimiter } from '../common/guards/sliding-window-limiter';
+import { SchoolIpCacheService } from '../common/guards/school-ip-cache.service';
+import { AppLoggerService } from '../common/logger/app-logger.service';
 
 interface TournamentSocketData {
   userId?: string;
@@ -27,7 +30,7 @@ export type AuthenticatedTournamentSocket = Socket<
   TournamentSocketData
 >;
 
-@UseFilters(new WsExceptionFilter())
+@UseFilters(WsExceptionFilter)
 @WebSocketGateway({ namespace: '/tournament' })
 export class TournamentGateway
   implements OnGatewayConnection, OnGatewayDisconnect, OnGatewayInit
@@ -35,9 +38,17 @@ export class TournamentGateway
   @WebSocketServer()
   server!: Server;
 
+  private readonly connectionLimiter = new SlidingWindowLimiter(120, 60_000);
+  private readonly schoolConnectionLimiter = new SlidingWindowLimiter(
+    1200,
+    60_000,
+  );
+
   constructor(
     private readonly tournamentService: TournamentService,
     private readonly jwtService: JwtService,
+    @Optional() private readonly appLogger?: AppLoggerService,
+    @Optional() private readonly schoolIpCache?: SchoolIpCacheService,
   ) {}
 
   afterInit(server: Server): void {
@@ -55,9 +66,47 @@ export class TournamentGateway
     return null;
   }
 
-  handleConnection(client: AuthenticatedTournamentSocket): void {
+  private extractClientIp(client: Socket): string {
+    const forwardedFor = client.handshake.headers?.['x-forwarded-for'];
+    const realIp = client.handshake.headers?.['x-real-ip'];
+    let ip =
+      typeof forwardedFor === 'string'
+        ? forwardedFor.split(',')[0].trim()
+        : typeof realIp === 'string'
+          ? realIp.trim()
+          : client.handshake.address ||
+            client.conn?.remoteAddress ||
+            '127.0.0.1';
+
+    if (ip.startsWith('::ffff:')) {
+      ip = ip.substring(7);
+    }
+    return ip;
+  }
+
+  async handleConnection(client: AuthenticatedTournamentSocket): Promise<void> {
+    const ip = this.extractClientIp(client);
+    const isSchoolIp = await this.schoolIpCache?.isTrustedSchoolIp(ip);
+    const limiter = isSchoolIp
+      ? this.schoolConnectionLimiter
+      : this.connectionLimiter;
+    if (!limiter.tryConsume(ip)) {
+      this.appLogger?.warn(
+        'WS_CONNECTION_RATE_LIMITED',
+        'Tournament WS bağlantı limiti aşıldı',
+        { context: 'TournamentGateway', socketId: client.id, ip },
+      );
+      client.disconnect(true);
+      return;
+    }
+
     const token = this.extractToken(client);
     if (!token) {
+      this.appLogger?.warn('WS_AUTH_REJECTED', 'Tournament missing WS token', {
+        context: 'TournamentGateway',
+        socketId: client.id,
+        ip,
+      });
       client.disconnect(true);
       return;
     }

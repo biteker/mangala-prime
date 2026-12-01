@@ -69,7 +69,7 @@ export const useLobbyStore = create<LobbyState>((set, get) => ({
 
     const newSocket = io(`${socketUrl}/lobby`, {
       auth: { token },
-      transports: ['websocket'],
+      transports: ['websocket', 'polling'],
     });
 
     newSocket.on('lobby:init_users', (users: OnlineUser[]) => {

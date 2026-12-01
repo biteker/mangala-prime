@@ -197,6 +197,7 @@ export interface TournamentDetailResponse extends TournamentSummary {
 export interface MyActiveTournamentStatusResponse {
   hasActiveTournamentMatch: boolean;
   isLockedInTournament: boolean;
+  isPreparingNextSet?: boolean;
   activeTournamentId: string | null;
   activeTournamentName: string | null;
   activeTournamentStatus: TournamentStatus | null;
@@ -206,4 +207,33 @@ export interface MyActiveTournamentStatusResponse {
   activeSetNumber: number | null;
   setsPerMatch: number | null;
   opponentUsername: string | null;
+}
+
+export type SystemLogLevel = 'INFO' | 'WARN' | 'ERROR';
+
+export type SystemLogMetadataValue = string | number | boolean | null;
+
+export interface SystemLogEntry {
+  id: string;
+  timestamp: string;
+  level: SystemLogLevel;
+  event: string;
+  context: string;
+  message: string;
+  matchId?: string;
+  tournamentId?: string;
+  pairingId?: string;
+  round?: number;
+  setNumber?: number;
+  userId?: string;
+  socketId?: string;
+  ip?: string;
+  errorCode?: string;
+  metadata?: Record<string, SystemLogMetadataValue>;
+  stack?: string;
+}
+
+export interface AdminLogsResponse {
+  items: SystemLogEntry[];
+  totalBuffered: number;
 }

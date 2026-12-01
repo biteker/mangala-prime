@@ -23,6 +23,40 @@ Kayıtlar en yeniden en eskiye doğru sıralanır.
 **PR:** #...
 ```
 
+### Oturum [2026-12-01] — Faz G (T-29…T-33): Turnuva 2. Set Kilitlenmesi, Senkron Geçiş, Yetki/Atomiklik Sertleştirmesi, Okul Ağı Rate-Limit ve Merkezi Loglama
+
+**Tamamlanan Görev:** `docs/tournament-set2-lock-and-logging-prompt-v2.md` şartnamesindeki `K-8…K-12` kararları ve `T-29…T-33` görevleri sırasıyla tamamlandı:
+- **T-29 (Merkezi Loglama & İstemci Tanılama):** `backend/src/common/logger/` altında `AppLoggerService` (stdout/stderr JSON, hassas alan maskeleme `[REDACTED]`, 200 kayıtlık `WARN`/`ERROR` Ring Buffer) ve `@Global()` `AppLoggerModule` kuruldu; `HttpExceptionFilter`, `WsExceptionFilter`, `GameService`, `GameGateway`, `TournamentService`, `TournamentGateway` ve `LobbyGateway` loglama ile bağlandı. `POST /diagnostics/client-log`, `game:client_diagnostic`, `GET/DELETE /admin/logs` ve `AdminPage.tsx` → `📋 Sistem Logları` sekmesi eklendi.
+- **T-30 (Kesin Oyun Durumu, Atomiklik, Yetki & Yan Hatalar):** `GameStateUpdatePayload` içine `matchId`, `player1Id`, `player2Id`, `seq`, `lastMove`; `GameReconnectAckPayload`, `GameTournamentNextSetPayload` ve `TournamentMatchAssignedPayload` içine `player1Id`, `player2Id` ve `seq` eklendi. `GameService.validateMove` `userId` tabanlı hale getirildi; `processMove` bellek güncellemeleri `await prisma.moveHistory.create` öncesine alındı ve `isFinishing` kilidi eklendi. `handleAbandon` (3. kişi `INVALID_PLAYER` reddi), chat oda üyeliği, `exportCsv` yetki kontrolü, `KNOCKOUT` reddi, `freezeTurnTimer` saniye düzeltmesi, `handleDisconnectTimeout` turnuva bildirimi, `LobbyService` çoklu `onMatchFinished` ile `'playing' -> 'lobby'` sıfırlaması ve `EloService` friendly forfeit kazanan hatası + `_count` optimizasyonu tamamlandı.
+- **T-31 (Senkron 2. Set Geçişi & 6.5 Sn Kurtarma):** `TournamentService` 1. set bitiminde 5 sn sunucu beklemesi (`SET_TRANSITION_DELAY_MS`) ve `isPreparingNextSet` durumu ile her iki oyuncuyu aynı anda 2. sete geçirecek şekilde güncellendi; `overridePairingResult` ile bekleyen timer iptali eklendi. `GamePage.tsx` üzerindeki `"⚔️ Hemen 2. Sete Geç"` butonu kaldırılıp 6.5 sn `refreshMyActiveStatus` yedek kurtarma eklendi.
+- **T-32 (Kalıcı Soket, Transport Fallback, PixiJS & Dinamik Watchdog):** Tüm soketlere `['websocket', 'polling']` eklendi; `game.store.ts` bağlı `/game` soketini kesmeden `game:reconnect` ile yeniden kullanacak, `connect_error`/kopmalarda `restoreSession()` ile JWT yenileyecek ve `seq` + `lastMove` ile animasyon yönetecektir. `GamePage.tsx` board-diff kuyu tahmini silinip dinamik Watchdog (`Math.max(3500, stepCount * 220 + 1800)`) eklendi. `MangalaBoard.ts` (`activeTimelines`, `allVisualStones`, `killAllActiveAnimations`, `forceSync`, `setPerspective`) ve `MangalaReactBoard.tsx` (`[]` mount + `latestPropsRef`) ile 2. set WebGL yıkımı ve GSAP sızıntısı giderildi.
+- **T-33 (Okul Ağı Rate-Limit & Dokümantasyon):** `SchoolIpCacheService` (60 sn TTL + invalidate) ve `UserOrIpThrottlerGuard` (`userId` bazlı kota, `TrustedSchoolIp` için 10x limit) devreye alındı; WS gateway handshake limitörleri okul IP'si için 1200/dk olacak şekilde güncellendi ve `docs/spec.md` senkronize edildi.
+
+**Oluşturulan/Değiştirilen Dosyalar:**
+- `shared/types/api-response.types.ts`, `socket-events.types.ts`
+- `backend/src/common/logger/app-logger.service.ts`, `app-logger.module.ts`, `app-logger.service.spec.ts`
+- `backend/src/common/dto/client-diagnostic.dto.ts`
+- `backend/src/common/guards/school-ip-cache.service.ts`, `school-ip-cache.module.ts`, `user-or-ip-throttler.guard.ts`, `user-or-ip-throttler.guard.spec.ts`
+- `backend/src/common/filters/http-exception.filter.ts`, `ws-exception.filter.ts`
+- `backend/src/app.module.ts`, `main.ts`, `app.controller.ts`
+- `backend/src/admin/admin.controller.ts`, `admin.service.ts`
+- `backend/src/elo/elo.service.ts`, `elo.service.spec.ts`
+- `backend/src/game/types/game-room.types.ts`, `game.service.ts`, `game.gateway.ts`, `game.service.spec.ts`, `game.gateway.spec.ts`
+- `backend/src/lobby/lobby.service.ts`, `lobby.gateway.ts`
+- `backend/src/tournament/tournament.controller.ts`, `tournament.service.ts`, `tournament.gateway.ts`, `tournament.service.spec.ts`
+- `frontend/src/stores/game.store.ts`, `tournament.store.ts`, `lobby.store.ts`, `game.store.spec.ts`, `tournament.store.spec.ts`
+- `frontend/src/components/MangalaBoard/MangalaBoard.ts`, `MangalaReactBoard.tsx`
+- `frontend/src/components/GamePage.tsx`, `GamePage.spec.tsx`, `AdminPage.tsx`
+- `docs/spec.md`
+
+**Test Sonuçları:** 193/193 test geçti (159 backend + 34 frontend)
+**Derleme:** ✅ Hatasız (`npm run build -w shared`, `npm run lint`, `npm run test`, `npm run build` başarılı)
+**Açık Sorunlar:** Yok
+**Bir Sonraki Görev:** `feature/tournament-set2-lock-and-logging` dalının push/PR ve `develop` / `main` birleştirme süreci
+**Commit:** fix(tournament,game,logging): resolve set 2 lock, sync transition, authz, school rate-limit and centralized logging
+
+---
+
 ### Oturum [2026-11-26] — Turnuva Tur Sonu Yönlendirme Düzeltmesi, Global Turnuva Soketi ve Katı Kilit (Hard Lock)
 
 **Tamamlanan Görev:** Turnuva maçı/turu bittiğinde `#/tournaments` yerine `#/lobby` sayfasına atma ve oyuncu başka ekranda/oyundayken yeni tur maçının başlamaması sorunları katı kilit (Hard Lock) + global turnuva soketi mimarisiyle çözüldü.

@@ -1,4 +1,5 @@
 import { Player, GameEndReason } from './game.types';
+import type { SystemLogMetadataValue } from './api-response.types';
 
 // Lobby Events
 export interface LobbyUserStatusPayload {
@@ -38,10 +39,23 @@ export interface GameMovePayload {
   pitIndex: number;
 }
 
+export interface LastMoveSummary {
+  pitIndex: number;
+  stoneCount: number;
+  player: Player;
+  extraTurn: boolean;
+  capturedPits?: number[];
+}
+
 export interface GameStateUpdatePayload {
+  matchId: string;
   board: number[];
   nextPlayerId: string;
   turnTimeLeft: number;
+  player1Id: string;
+  player2Id: string;
+  seq: number;
+  lastMove: LastMoveSummary | null;
 }
 
 export interface GameMatchFoundPayload {
@@ -84,6 +98,9 @@ export interface GameReconnectAckPayload {
   matchId: string;
   opponentUsername: string;
   yourColor: Player;
+  player1Id: string;
+  player2Id: string;
+  seq: number;
   tournamentId?: string;
   setNumber?: number;
   setsPerMatch?: number;
@@ -95,6 +112,8 @@ export interface GameTournamentNextSetPayload {
   tournamentId: string;
   setNumber: number;
   setsPerMatch: number;
+  player1Id: string;
+  player2Id: string;
 }
 
 export interface GameChatTogglePayload {
@@ -146,6 +165,8 @@ export interface TournamentMatchAssignedPayload {
   setNumber: number;
   setsPerMatch: number;
   opponentUsername: string;
+  player1Id: string;
+  player2Id: string;
 }
 
 export interface TournamentUpdatedPayload {
@@ -158,4 +179,19 @@ export interface TournamentStatusChangedPayload {
   tournamentId: string;
   status: string;
   currentRound: number;
+}
+
+export interface ClientDiagnosticPayload {
+  event: string;
+  level: 'WARN' | 'ERROR';
+  message: string;
+  matchId?: string | null;
+  tournamentId?: string | null;
+  setNumber?: number | null;
+  yourColor?: number | null;
+  currentPlayerId?: string | null;
+  isAnimating?: boolean;
+  seq?: number | null;
+  route?: string;
+  metadata?: Record<string, SystemLogMetadataValue>;
 }

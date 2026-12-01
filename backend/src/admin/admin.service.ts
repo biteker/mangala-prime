@@ -1,6 +1,7 @@
 import {
   Injectable,
   Inject,
+  Optional,
   BadRequestException,
   ConflictException,
   NotFoundException,
@@ -9,6 +10,7 @@ import {
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { APP_CONFIG, type AppConfig } from '../common/config/app-config';
+import { SchoolIpCacheService } from '../common/guards/school-ip-cache.service';
 import type {
   TrustedSchoolIpItem,
   AdminUserItem,
@@ -36,6 +38,7 @@ export class AdminService {
   constructor(
     private readonly prisma: PrismaService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
+    @Optional() private readonly schoolIpCache?: SchoolIpCacheService,
   ) {}
 
   async isTrustedSchoolIp(ipAddress: string): Promise<boolean> {
@@ -118,6 +121,7 @@ export class AdminService {
           createdById,
         },
       });
+      this.schoolIpCache?.invalidate();
 
       return {
         id: created.id,
@@ -163,6 +167,7 @@ export class AdminService {
             : {}),
         },
       });
+      this.schoolIpCache?.invalidate();
 
       return {
         id: updated.id,
@@ -194,6 +199,7 @@ export class AdminService {
       }
 
       await this.prisma.trustedSchoolIp.delete({ where: { id } });
+      this.schoolIpCache?.invalidate();
       return { deleted: true };
     } catch (error) {
       if (error instanceof NotFoundException) throw error;
