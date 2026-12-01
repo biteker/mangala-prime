@@ -1,4 +1,4 @@
-import { BadRequestException, UseFilters } from '@nestjs/common';
+import { BadRequestException, Optional, UseFilters } from '@nestjs/common';
 import {
   WebSocketGateway,
   WebSocketServer,
@@ -23,10 +23,15 @@ import type {
   GameMessagePayload,
   GameRematchOfferPayload,
   GameRematchResponsePayload,
+  ClientDiagnosticPayload,
+  SystemLogMetadataValue,
 } from '@mangala/shared';
 import { GameEndReason } from '@mangala/shared';
 import { SlidingWindowLimiter } from '../common/guards/sliding-window-limiter';
+import { SchoolIpCacheService } from '../common/guards/school-ip-cache.service';
 import { WsExceptionFilter } from '../common/filters/ws-exception.filter';
+import { AppLoggerService } from '../common/logger/app-logger.service';
+import { ClientDiagnosticDto } from '../common/dto/client-diagnostic.dto';
 
 interface GameSocketData {
   userId?: string;
@@ -40,7 +45,7 @@ export type AuthenticatedGameSocket = Socket<
   GameSocketData
 >;
 
-@UseFilters(new WsExceptionFilter())
+@UseFilters(WsExceptionFilter)
 @WebSocketGateway({ namespace: '/game' })
 export class GameGateway
   implements OnGatewayConnection, OnGatewayDisconnect, OnGatewayInit
@@ -49,13 +54,20 @@ export class GameGateway
   server!: Server;
 
   private readonly connectionLimiter = new SlidingWindowLimiter(120, 60_000);
+  private readonly schoolConnectionLimiter = new SlidingWindowLimiter(
+    1200,
+    60_000,
+  );
   private readonly moveLimiter = new SlidingWindowLimiter(10, 5_000);
   private readonly chatLimiter = new SlidingWindowLimiter(5, 10_000);
   private readonly rematchLimiter = new SlidingWindowLimiter(5, 10_000);
+  private readonly diagnosticLimiter = new SlidingWindowLimiter(10, 60_000);
 
   constructor(
     private readonly gameService: GameService,
     private readonly jwtService: JwtService,
+    @Optional() private readonly appLogger?: AppLoggerService,
+    @Optional() private readonly schoolIpCache?: SchoolIpCacheService,
   ) {}
 
   afterInit(server: Server): void {
@@ -76,6 +88,11 @@ export class GameGateway
 
     const token = this.extractHandshakeToken(client);
     if (!token) {
+      this.appLogger?.warn('WS_AUTH_REJECTED', 'Missing handshake token', {
+        context: 'GameGateway',
+        socketId: client.id,
+        ip: this.extractClientIp(client),
+      });
       client.disconnect(true);
       return null;
     }
@@ -86,6 +103,11 @@ export class GameGateway
         username: string;
       }>(token);
       if (!payload?.sub) {
+        this.appLogger?.warn('WS_AUTH_REJECTED', 'Token missing sub claim', {
+          context: 'GameGateway',
+          socketId: client.id,
+          ip: this.extractClientIp(client),
+        });
         client.disconnect(true);
         return null;
       }
@@ -95,7 +117,15 @@ export class GameGateway
         username: payload.username,
       };
       return payload.sub;
-    } catch {
+    } catch (error) {
+      this.appLogger?.warn('WS_AUTH_REJECTED', 'Invalid or expired WS JWT', {
+        context: 'GameGateway',
+        socketId: client.id,
+        ip: this.extractClientIp(client),
+        metadata: {
+          reason: error instanceof Error ? error.message : 'JWT_VERIFY_FAILED',
+        },
+      });
       client.disconnect(true);
       return null;
     }
@@ -143,7 +173,16 @@ export class GameGateway
   async handleConnection(client: AuthenticatedGameSocket): Promise<void> {
     try {
       const ip = this.extractClientIp(client);
-      if (!this.connectionLimiter.tryConsume(ip)) {
+      const isSchoolIp = await this.schoolIpCache?.isTrustedSchoolIp(ip);
+      const limiter = isSchoolIp
+        ? this.schoolConnectionLimiter
+        : this.connectionLimiter;
+      if (!limiter.tryConsume(ip)) {
+        this.appLogger?.warn(
+          'WS_CONNECTION_RATE_LIMITED',
+          'Game WS bağlantı limiti aşıldı',
+          { context: 'GameGateway', socketId: client.id, ip },
+        );
         client.disconnect(true);
         return;
       }
@@ -192,6 +231,12 @@ export class GameGateway
     }
 
     if (!this.moveLimiter.tryConsume(userId)) {
+      this.appLogger?.warn('WS_RATE_LIMITED', 'Move rate limit exceeded', {
+        context: 'GameGateway',
+        userId,
+        socketId: client.id,
+        matchId: payload?.matchId,
+      });
       client.emit('game:error', {
         error: {
           code: 'RATE_LIMITED',
@@ -205,6 +250,12 @@ export class GameGateway
     const moveDto = plainToInstance(MoveDto, payload);
     const errors = await validate(moveDto);
     if (errors.length > 0) {
+      this.appLogger?.warn('WS_DTO_VALIDATION_FAILED', 'Invalid move DTO', {
+        context: 'GameGateway',
+        userId,
+        socketId: client.id,
+        matchId: payload?.matchId,
+      });
       const room = this.gameService.getRoom(payload.matchId);
       client.emit('game:error', {
         error: {
@@ -217,7 +268,11 @@ export class GameGateway
     }
 
     // 2. İş mantığı validasyonu (sıra, kuyu sahipliği, dolu olması vb.)
-    const validation = await this.gameService.validateMove(client.id, payload);
+    const validation = await this.gameService.validateMove(
+      userId,
+      client.id,
+      payload,
+    );
     if (!validation.valid) {
       client.emit('game:error', {
         error: {
@@ -243,9 +298,14 @@ export class GameGateway
       });
     } else {
       this.server.to(payload.matchId).emit('game:state_update', {
+        matchId: payload.matchId,
         board: result.newBoard,
         nextPlayerId: result.nextPlayerId,
         turnTimeLeft: this.gameService.getTurnTimeLimit(),
+        player1Id: result.player1Id,
+        player2Id: result.player2Id,
+        seq: result.seq,
+        lastMove: result.lastMove,
       });
     }
   }
@@ -273,6 +333,14 @@ export class GameGateway
       client.id,
     );
 
+    if (client.rooms) {
+      for (const existingRoom of client.rooms) {
+        if (existingRoom !== client.id && existingRoom !== payload.matchId) {
+          await client.leave(existingRoom);
+        }
+      }
+    }
+
     await client.join(payload.matchId);
 
     const opponentUsername =
@@ -288,6 +356,9 @@ export class GameGateway
       matchId: room.matchId,
       opponentUsername,
       yourColor,
+      player1Id: room.player1Id,
+      player2Id: room.player2Id,
+      seq: room.seq,
       ...(room.tournamentMeta
         ? {
             tournamentId: room.tournamentMeta.tournamentId,
@@ -300,9 +371,14 @@ export class GameGateway
     // Rakip istemcinin oda bağlantısını ve güncel hamle sırasını anlık görmesini sağla
     if (typeof client.to === 'function') {
       client.to(payload.matchId)?.emit('game:state_update', {
+        matchId: room.matchId,
         board: room.board,
         nextPlayerId,
         turnTimeLeft: room.turnTimeLeft,
+        player1Id: room.player1Id,
+        player2Id: room.player2Id,
+        seq: room.seq,
+        lastMove: null,
       });
     }
   }
@@ -328,14 +404,29 @@ export class GameGateway
   }
 
   @SubscribeMessage('game:chat_toggle')
-  handleChatToggle(
+  async handleChatToggle(
     @ConnectedSocket() client: AuthenticatedGameSocket,
     @MessageBody() payload: GameChatTogglePayload,
-  ): void {
-    const userId = client.data.userId;
+  ): Promise<void> {
+    const userId = await this.ensureAuthenticatedUser(client);
     if (!userId) return;
 
     if (!payload || !payload.matchId) return;
+
+    const room = this.gameService.getRoom(payload.matchId);
+    if (!room || (room.player1Id !== userId && room.player2Id !== userId)) {
+      this.appLogger?.warn(
+        'UNAUTHORIZED_CHAT_TOGGLE',
+        'Yetkisiz sohbet ayarı değişikliği engellendi',
+        {
+          context: 'GameGateway',
+          userId,
+          socketId: client.id,
+          matchId: payload.matchId,
+        },
+      );
+      return;
+    }
 
     this.gameService.toggleChat(payload.matchId, userId, payload.chatEnabled);
 
@@ -347,11 +438,11 @@ export class GameGateway
   }
 
   @SubscribeMessage('game:message')
-  handleChatMessage(
+  async handleChatMessage(
     @ConnectedSocket() client: AuthenticatedGameSocket,
     @MessageBody() payload: GameMessagePayload,
-  ): void {
-    const userId = client.data.userId;
+  ): Promise<void> {
+    const userId = await this.ensureAuthenticatedUser(client);
     if (!userId) return;
 
     if (!this.chatLimiter.tryConsume(userId)) {
@@ -366,6 +457,25 @@ export class GameGateway
 
     if (!payload || !payload.matchId || !payload.message) return;
 
+    const room = this.gameService.getRoom(payload.matchId);
+    if (!room || (room.player1Id !== userId && room.player2Id !== userId)) {
+      this.appLogger?.warn(
+        'UNAUTHORIZED_CHAT_MESSAGE',
+        'Yetkisiz sohbet mesajı engellendi',
+        {
+          context: 'GameGateway',
+          userId,
+          socketId: client.id,
+          matchId: payload.matchId,
+        },
+      );
+      return;
+    }
+
+    if (!room.p1ChatEnabled || !room.p2ChatEnabled) {
+      return;
+    }
+
     // Sanitize message to prevent XSS
     const sanitizedMessage = this.sanitizeMessage(payload.message);
 
@@ -375,6 +485,55 @@ export class GameGateway
       message: sanitizedMessage,
       type: payload.type,
     });
+  }
+
+  @SubscribeMessage('game:client_diagnostic')
+  async handleClientDiagnostic(
+    @ConnectedSocket() client: AuthenticatedGameSocket,
+    @MessageBody() payload: ClientDiagnosticPayload,
+  ): Promise<void> {
+    const userId = await this.ensureAuthenticatedUser(client);
+    if (!userId) return;
+
+    if (!this.diagnosticLimiter.tryConsume(userId)) {
+      return;
+    }
+
+    const dto = plainToInstance(ClientDiagnosticDto, payload);
+    const errors = await validate(dto);
+    if (errors.length > 0) {
+      return;
+    }
+
+    const metadata: Record<string, SystemLogMetadataValue> = {
+      ...(dto.metadata ?? {}),
+      ...(dto.yourColor !== undefined ? { yourColor: dto.yourColor } : {}),
+      ...(dto.currentPlayerId !== undefined
+        ? { currentPlayerId: dto.currentPlayerId }
+        : {}),
+      ...(dto.isAnimating !== undefined
+        ? { isAnimating: dto.isAnimating }
+        : {}),
+      ...(dto.seq !== undefined ? { seq: dto.seq } : {}),
+      ...(dto.route ? { route: dto.route } : {}),
+    };
+
+    const fields = {
+      context: 'Client',
+      userId,
+      socketId: client.id,
+      ip: this.extractClientIp(client),
+      matchId: dto.matchId ?? undefined,
+      tournamentId: dto.tournamentId ?? undefined,
+      setNumber: dto.setNumber ?? undefined,
+      metadata: Object.keys(metadata).length > 0 ? metadata : undefined,
+    };
+
+    if (dto.level === 'ERROR') {
+      this.appLogger?.error(dto.event, dto.message, undefined, fields);
+    } else {
+      this.appLogger?.warn(dto.event, dto.message, fields);
+    }
   }
 
   @SubscribeMessage('game:rematch_offer')

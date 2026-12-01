@@ -1,6 +1,8 @@
 import {
   Injectable,
   OnModuleInit,
+  OnModuleDestroy,
+  Optional,
   BadRequestException,
   ForbiddenException,
   NotFoundException,
@@ -9,6 +11,7 @@ import {
 import { Server } from 'socket.io';
 import * as crypto from 'crypto';
 import { PrismaService } from '../common/prisma/prisma.service';
+import { AppLoggerService } from '../common/logger/app-logger.service';
 import { GameService } from '../game/game.service';
 import {
   generateSwissRound,
@@ -30,6 +33,14 @@ import {
 } from './dto/tournament.dto';
 
 const JOIN_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+export const SET_TRANSITION_DELAY_MS = 5_000;
+
+interface PendingSetTimerEntry {
+  timer: NodeJS.Timeout;
+  tournamentId: string;
+  player1Id: string;
+  player2Id: string;
+}
 
 function generateJoinCode(): string {
   const bytes = crypto.randomBytes(6);
@@ -49,14 +60,16 @@ function escapeCsvCell(value: string | number | null | undefined): string {
 }
 
 @Injectable()
-export class TournamentService implements OnModuleInit {
+export class TournamentService implements OnModuleInit, OnModuleDestroy {
   private server: Server | null = null;
   private readonly userSockets = new Map<string, Set<string>>();
+  private readonly pendingSetTimers = new Map<string, PendingSetTimerEntry>();
   private onPlayersLockedCallback: ((userIds: string[]) => void) | null = null;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly gameService: GameService,
+    @Optional() private readonly appLogger?: AppLoggerService,
   ) {}
 
   onModuleInit(): void {
@@ -65,6 +78,13 @@ export class TournamentService implements OnModuleInit {
         await this.onMatchFinished(matchId, winnerId);
       },
     );
+  }
+
+  onModuleDestroy(): void {
+    for (const entry of this.pendingSetTimers.values()) {
+      clearTimeout(entry.timer);
+    }
+    this.pendingSetTimers.clear();
   }
 
   registerOnPlayersLocked(callback: (userIds: string[]) => void): void {
@@ -163,6 +183,14 @@ export class TournamentService implements OnModuleInit {
     dto: CreateTournamentDto,
     creatorId: string,
   ): Promise<TournamentSummary> {
+    if ((dto.format as string | undefined) === 'KNOCKOUT') {
+      throw new BadRequestException({
+        code: 'UNSUPPORTED_FORMAT',
+        message:
+          'Eleme (Knockout) formatı yakında eklenecektir; lütfen İsviçre (SWISS) formatını seçin.',
+      });
+    }
+
     try {
       let joinCode = generateJoinCode();
       for (let attempt = 0; attempt < 5; attempt++) {
@@ -709,6 +737,8 @@ export class TournamentService implements OnModuleInit {
             setNumber: 1,
             setsPerMatch: t.setsPerMatch,
             opponentUsername: usernameById.get(pair.player2Id) ?? 'Rakip',
+            player1Id: pair.player1Id,
+            player2Id: pair.player2Id,
           };
           const p2Payload: TournamentMatchAssignedPayload = {
             ...p1Payload,
@@ -782,12 +812,19 @@ export class TournamentService implements OnModuleInit {
         p2SetWins += 1;
       }
 
-      // If 2-set match and Set 1 just finished, auto-start Set 2 with swapped P1/P2
+      // If 2-set match and Set 1 just finished, schedule synced Set 2 transition after 5s
       if (
         tournament.setsPerMatch === 2 &&
         pairing.setNumber === 1 &&
         pairing.player2Id
       ) {
+        if (this.pendingSetTimers.has(pairing.id)) {
+          return;
+        }
+
+        const p1Id = pairing.player1Id;
+        const p2Id = pairing.player2Id;
+
         await this.prisma.tournamentPairing.update({
           where: { id: pairing.id },
           data: {
@@ -797,73 +834,44 @@ export class TournamentService implements OnModuleInit {
           },
         });
 
-        // Swap P1 and P2 for Set 2 so first-mover advantage is fair
-        const set2Match = await this.prisma.match.create({
-          data: {
-            player1Id: pairing.player2Id,
-            player2Id: pairing.player1Id,
-            status: 'ACTIVE',
-            isFriendly: !tournament.affectsGlobalElo,
-            tournamentId: tournament.id,
-            tournamentPairingId: pairing.id,
-          },
-        });
-
-        await this.gameService.initializeGame(
-          set2Match.id,
-          pairing.player2Id,
-          pairing.player1Id,
-          {
-            tournamentId: tournament.id,
-            setNumber: 2,
-            setsPerMatch: 2,
-          },
-        );
-
-        this.gameService.emitTournamentNextSet?.({
-          oldMatchId: matchId,
-          newMatchId: set2Match.id,
-          tournamentId: tournament.id,
-          setNumber: 2,
-          setsPerMatch: 2,
-        });
-
-        const users = await this.prisma.user.findMany({
-          where: { id: { in: [pairing.player1Id, pairing.player2Id] } },
-          select: { id: true, username: true },
-        });
-        const nameMap = new Map(users.map((u) => [u.id, u.username]));
-
-        const p1Payload: TournamentMatchAssignedPayload = {
-          tournamentId: tournament.id,
-          pairingId: pairing.id,
-          matchId: set2Match.id,
-          round: pairing.round,
-          tableNumber: pairing.tableNumber,
-          setNumber: 2,
-          setsPerMatch: 2,
-          opponentUsername: nameMap.get(pairing.player2Id) ?? 'Rakip',
-        };
-        const p2Payload: TournamentMatchAssignedPayload = {
-          ...p1Payload,
-          opponentUsername: nameMap.get(pairing.player1Id) ?? 'Rakip',
-        };
-
-        this.emitToUser(
-          pairing.player1Id,
-          'tournament:match_assigned',
-          p1Payload,
-        );
-        this.emitToUser(
-          pairing.player2Id,
-          'tournament:match_assigned',
-          p2Payload,
-        );
         this.broadcastTournamentUpdate(
           tournament.id,
           tournament.status,
           tournament.currentRound,
         );
+
+        this.appLogger?.info(
+          'TOURNAMENT_SET2_SCHEDULED',
+          '2. set geçişi 5 saniye sonraya zamanlandı',
+          {
+            context: 'TournamentService',
+            tournamentId: tournament.id,
+            pairingId: pairing.id,
+            matchId,
+            round: pairing.round,
+            setNumber: 2,
+          },
+        );
+
+        const timer = setTimeout(() => {
+          void this.executeDelayedSet2Start(
+            matchId,
+            tournament.id,
+            pairing.id,
+            p1Id,
+            p2Id,
+            pairing.round,
+            pairing.tableNumber,
+            tournament.affectsGlobalElo,
+          );
+        }, SET_TRANSITION_DELAY_MS);
+
+        this.pendingSetTimers.set(pairing.id, {
+          timer,
+          tournamentId: tournament.id,
+          player1Id: p1Id,
+          player2Id: p2Id,
+        });
         return;
       }
 
@@ -895,8 +903,147 @@ export class TournamentService implements OnModuleInit {
         status: finalStatus ?? tournament.status,
         currentRound: tournament.currentRound,
       });
-    } catch {
-      // Prevent tournament hook error from breaking match cleanup
+    } catch (error) {
+      this.appLogger?.error(
+        'TOURNAMENT_MATCH_HOOK_ERROR',
+        'Turnuva maç bitiş kancası hata verdi',
+        error,
+        { context: 'TournamentService', matchId },
+      );
+    }
+  }
+
+  private async executeDelayedSet2Start(
+    oldMatchId: string,
+    tournamentId: string,
+    pairingId: string,
+    originalP1Id: string,
+    originalP2Id: string,
+    round: number,
+    tableNumber: number,
+    affectsGlobalElo: boolean,
+  ): Promise<void> {
+    this.pendingSetTimers.delete(pairingId);
+
+    try {
+      const [freshPairing, freshTournament] = await Promise.all([
+        this.prisma.tournamentPairing.findUnique({
+          where: { id: pairingId },
+          select: { id: true, result: true, setNumber: true },
+        }),
+        this.prisma.tournament.findUnique({
+          where: { id: tournamentId },
+          select: { id: true, status: true, currentRound: true },
+        }),
+      ]);
+
+      if (
+        !freshPairing ||
+        freshPairing.result !== 'PENDING' ||
+        !freshTournament ||
+        freshTournament.status !== 'IN_PROGRESS'
+      ) {
+        this.appLogger?.info(
+          'TOURNAMENT_SET2_CANCELLED',
+          '2. set başlatılmadan iptal edildi (hakem kararı veya turnuva durumu değişti)',
+          {
+            context: 'TournamentService',
+            tournamentId,
+            pairingId,
+            round,
+            setNumber: 2,
+          },
+        );
+        return;
+      }
+
+      // Swap P1 and P2 for Set 2 so first-mover advantage is fair
+      const set2P1Id = originalP2Id;
+      const set2P2Id = originalP1Id;
+
+      const set2Match = await this.prisma.match.create({
+        data: {
+          player1Id: set2P1Id,
+          player2Id: set2P2Id,
+          status: 'ACTIVE',
+          isFriendly: !affectsGlobalElo,
+          tournamentId,
+          tournamentPairingId: pairingId,
+        },
+      });
+
+      await this.gameService.initializeGame(set2Match.id, set2P1Id, set2P2Id, {
+        tournamentId,
+        setNumber: 2,
+        setsPerMatch: 2,
+      });
+
+      this.gameService.emitTournamentNextSet?.({
+        oldMatchId,
+        newMatchId: set2Match.id,
+        tournamentId,
+        setNumber: 2,
+        setsPerMatch: 2,
+        player1Id: set2P1Id,
+        player2Id: set2P2Id,
+      });
+
+      const users = await this.prisma.user.findMany({
+        where: { id: { in: [set2P1Id, set2P2Id] } },
+        select: { id: true, username: true },
+      });
+      const nameMap = new Map(users.map((u) => [u.id, u.username]));
+
+      const p1Payload: TournamentMatchAssignedPayload = {
+        tournamentId,
+        pairingId,
+        matchId: set2Match.id,
+        round,
+        tableNumber,
+        setNumber: 2,
+        setsPerMatch: 2,
+        opponentUsername: nameMap.get(set2P2Id) ?? 'Rakip',
+        player1Id: set2P1Id,
+        player2Id: set2P2Id,
+      };
+      const p2Payload: TournamentMatchAssignedPayload = {
+        ...p1Payload,
+        opponentUsername: nameMap.get(set2P1Id) ?? 'Rakip',
+      };
+
+      this.emitToUser(set2P1Id, 'tournament:match_assigned', p1Payload);
+      this.emitToUser(set2P2Id, 'tournament:match_assigned', p2Payload);
+      this.broadcastTournamentUpdate(
+        tournamentId,
+        freshTournament.status,
+        freshTournament.currentRound,
+      );
+
+      this.appLogger?.info(
+        'TOURNAMENT_SET2_STARTED',
+        '2. set odası ve sayacı senkron olarak başlatıldı',
+        {
+          context: 'TournamentService',
+          tournamentId,
+          pairingId,
+          matchId: set2Match.id,
+          round,
+          setNumber: 2,
+        },
+      );
+    } catch (error) {
+      this.appLogger?.error(
+        'TOURNAMENT_SET2_START_ERROR',
+        '2. set başlatılırken hata oluştu',
+        error,
+        {
+          context: 'TournamentService',
+          tournamentId,
+          pairingId,
+          round,
+          setNumber: 2,
+        },
+      );
     }
   }
 
@@ -928,6 +1075,13 @@ export class TournamentService implements OnModuleInit {
           code: 'NOT_FOUND',
           message: 'Eşleşme bulunamadı.',
         });
+      }
+
+      // Cancel any pending Set 2 transition timer for this pairing
+      const pendingTimer = this.pendingSetTimers.get(pairingId);
+      if (pendingTimer) {
+        clearTimeout(pendingTimer.timer);
+        this.pendingSetTimers.delete(pairingId);
       }
 
       // Close any active game rooms for this pairing
@@ -1069,7 +1223,13 @@ export class TournamentService implements OnModuleInit {
           },
         });
       return activeParticipantCount > 0;
-    } catch {
+    } catch (error) {
+      this.appLogger?.error(
+        'TOURNAMENT_LOCK_CHECK_FAILED',
+        'Turnuva kilit durumu sorgulanırken veritabanı hatası oluştu',
+        error,
+        { context: 'TournamentService', userId },
+      );
       return false;
     }
   }
@@ -1152,30 +1312,66 @@ export class TournamentService implements OnModuleInit {
         },
       });
 
+      const isPreparingNextSet = [...this.pendingSetTimers.values()].some(
+        (entry) => entry.player1Id === userId || entry.player2Id === userId,
+      );
+
       if (activeEntry?.tournament) {
         return {
           hasActiveTournamentMatch: false,
           isLockedInTournament: true,
+          ...(isPreparingNextSet ? { isPreparingNextSet: true } : {}),
           activeTournamentId: activeEntry.tournament.id,
           activeTournamentName: activeEntry.tournament.name,
           activeTournamentStatus: activeEntry.tournament.status,
           currentRound: activeEntry.tournament.currentRound,
           totalRounds: activeEntry.tournament.totalRounds,
           activeMatchId: null,
-          activeSetNumber: null,
+          activeSetNumber: isPreparingNextSet ? 2 : null,
           setsPerMatch: activeEntry.tournament.setsPerMatch,
           opponentUsername: null,
         };
       }
 
+      if (isPreparingNextSet) {
+        const pendingEntry = [...this.pendingSetTimers.values()].find(
+          (entry) => entry.player1Id === userId || entry.player2Id === userId,
+        );
+        return {
+          hasActiveTournamentMatch: false,
+          isLockedInTournament: true,
+          isPreparingNextSet: true,
+          activeTournamentId: pendingEntry?.tournamentId ?? null,
+          activeTournamentName: null,
+          activeTournamentStatus: 'IN_PROGRESS',
+          currentRound: null,
+          totalRounds: null,
+          activeMatchId: null,
+          activeSetNumber: 2,
+          setsPerMatch: 2,
+          opponentUsername: null,
+        };
+      }
+
       return this.emptyActiveStatus();
-    } catch {
+    } catch (error) {
+      this.appLogger?.error(
+        'TOURNAMENT_ACTIVE_STATUS_FAILED',
+        'Aktif turnuva durumu sorgulanırken veritabanı hatası oluştu',
+        error,
+        { context: 'TournamentService', userId },
+      );
       return this.emptyActiveStatus();
     }
   }
 
-  async exportStandingsCsv(tournamentId: string): Promise<string> {
-    const detail = await this.getTournamentDetail(tournamentId, '');
+  async exportStandingsCsv(
+    tournamentId: string,
+    requesterId: string,
+    requesterRole: UserRole,
+  ): Promise<string> {
+    const detail = await this.getTournamentDetail(tournamentId, requesterId);
+    this.ensureManagerAccess(detail.createdById, requesterId, requesterRole);
     const header = [
       'Sira',
       'Kullanici Adi',

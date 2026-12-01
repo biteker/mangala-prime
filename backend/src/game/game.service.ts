@@ -1,12 +1,14 @@
 import {
   Injectable,
   Inject,
+  Optional,
   NotFoundException,
   BadRequestException,
   InternalServerErrorException,
 } from '@nestjs/common';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { APP_CONFIG, type AppConfig } from '../common/config/app-config';
+import { AppLoggerService } from '../common/logger/app-logger.service';
 import { GameEngineService } from './game-engine.service';
 import { EloService } from '../elo/elo.service';
 import {
@@ -20,6 +22,7 @@ import {
   GameEndReason,
   GameMovePayload,
   GameTournamentNextSetPayload,
+  LastMoveSummary,
 } from '@mangala/shared';
 import { Server } from 'socket.io';
 
@@ -33,6 +36,10 @@ export interface ProcessMoveResult {
   newBoard: BoardState;
   nextPlayerId: string;
   gameOver: boolean;
+  seq: number;
+  lastMove: LastMoveSummary;
+  player1Id: string;
+  player2Id: string;
   winnerId?: string;
   p1EloChange?: number;
   p2EloChange?: number;
@@ -80,26 +87,39 @@ export class GameService {
   private readonly completedRematches = new Set<string>();
   private readonly reconnectTimers = new Map<string, NodeJS.Timeout>();
   private server: Server | null = null;
-  private onMatchFinishedCallback:
-    | ((matchId: string, winnerId?: string) => Promise<void>)
-    | null = null;
+  private readonly matchFinishedListeners: Array<
+    (matchId: string, winnerId?: string) => Promise<void> | void
+  > = [];
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly gameEngine: GameEngineService,
     private readonly eloService: EloService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
+    @Optional() private readonly appLogger?: AppLoggerService,
   ) {}
 
   registerOnMatchFinished(
-    callback: (matchId: string, winnerId?: string) => Promise<void>,
+    callback: (matchId: string, winnerId?: string) => Promise<void> | void,
   ): void {
-    this.onMatchFinishedCallback = callback;
+    this.matchFinishedListeners.push(callback);
   }
 
   private notifyMatchFinished(matchId: string, winnerId?: string): void {
-    if (this.onMatchFinishedCallback) {
-      void this.onMatchFinishedCallback(matchId, winnerId).catch(() => {});
+    for (const listener of this.matchFinishedListeners) {
+      void Promise.resolve(listener(matchId, winnerId)).catch(
+        (error: unknown) => {
+          this.appLogger?.error(
+            'MATCH_FINISHED_LISTENER_ERROR',
+            'Maç bitiş dinleyicisi hata verdi',
+            error,
+            {
+              context: 'GameService',
+              matchId,
+            },
+          );
+        },
+      );
     }
   }
 
@@ -127,7 +147,19 @@ export class GameService {
     return this.finishedMatches.get(matchId);
   }
 
-  getRoomForUser(userId: string): GameRoom | undefined {
+  getRoomForUser(
+    userId: string,
+    preferredMatchId?: string,
+  ): GameRoom | undefined {
+    if (preferredMatchId) {
+      const preferred = this.rooms.get(preferredMatchId);
+      if (
+        preferred &&
+        (preferred.player1Id === userId || preferred.player2Id === userId)
+      ) {
+        return preferred;
+      }
+    }
     for (const room of this.rooms.values()) {
       if (room.player1Id === userId || room.player2Id === userId) {
         return room;
@@ -174,6 +206,9 @@ export class GameService {
         turnTimeLeft: this.getTurnTimeLimit(),
         p1ChatEnabled: true,
         p2ChatEnabled: true,
+        seq: 0,
+        lastMove: null,
+        isFinishing: false,
         ...(tournamentMeta ? { tournamentMeta } : {}),
       };
 
@@ -183,6 +218,12 @@ export class GameService {
       return room;
     } catch (error) {
       if (error instanceof NotFoundException) throw error;
+      this.appLogger?.error(
+        'GAME_INIT_FAILED',
+        'Oyun odası kurulurken veritabanı hatası oluştu',
+        error,
+        { context: 'GameService', matchId },
+      );
       throw new InternalServerErrorException({
         code: 'INTERNAL_ERROR',
         message: 'Oyun odası kurulurken veritabanı hatası oluştu.',
@@ -190,9 +231,25 @@ export class GameService {
     }
   }
 
-  handlePlayerConnect(userId: string, socketId: string): Promise<void> {
+  handlePlayerConnect(
+    userId: string,
+    socketId: string,
+    preferredMatchId?: string,
+  ): Promise<void> {
+    const preferredRoom = preferredMatchId
+      ? this.rooms.get(preferredMatchId)
+      : undefined;
+    const roomsToCheck: GameRoom[] = preferredRoom
+      ? [
+          preferredRoom,
+          ...[...this.rooms.values()].filter(
+            (r) => r.matchId !== preferredMatchId,
+          ),
+        ]
+      : [...this.rooms.values()];
+
     // Kullanıcının içinde olduğu aktif odayı bul
-    for (const room of this.rooms.values()) {
+    for (const room of roomsToCheck) {
       if (room.player1Id === userId) {
         room.player1SocketId = socketId;
         this.clearReconnectTimer(userId);
@@ -332,20 +389,62 @@ export class GameService {
   }
 
   validateMove(
+    userId: string,
     socketId: string,
     payload: GameMovePayload,
   ): Promise<MoveValidationResult> {
     const room = this.rooms.get(payload.matchId);
     if (!room) {
+      this.appLogger?.warn('GAME_MOVE_REJECTED', 'Maç bulunamadı.', {
+        context: 'GameService',
+        matchId: payload.matchId,
+        userId,
+        socketId,
+        metadata: { pitIndex: payload.pitIndex, reason: 'ROOM_NOT_FOUND' },
+      });
       return Promise.resolve({ valid: false, reason: 'Maç bulunamadı.' });
     }
 
+    if (room.isFinishing) {
+      this.appLogger?.warn('GAME_MOVE_REJECTED', 'Maç sonlandırılıyor.', {
+        context: 'GameService',
+        matchId: payload.matchId,
+        userId,
+        socketId,
+        metadata: { pitIndex: payload.pitIndex, reason: 'MATCH_FINISHING' },
+      });
+      return Promise.resolve({
+        valid: false,
+        reason: 'Maç sonlandırılıyor.',
+        currentBoard: room.board,
+      });
+    }
+
     let playerIndex: Player;
-    if (room.player1SocketId === socketId) {
+    if (room.player1Id === userId) {
       playerIndex = 0;
-    } else if (room.player2SocketId === socketId) {
+      if (room.player1SocketId !== socketId) {
+        room.player1SocketId = socketId;
+        this.clearReconnectTimer(userId);
+      }
+    } else if (room.player2Id === userId) {
       playerIndex = 1;
+      if (room.player2SocketId !== socketId) {
+        room.player2SocketId = socketId;
+        this.clearReconnectTimer(userId);
+      }
     } else {
+      this.appLogger?.warn(
+        'GAME_MOVE_REJECTED',
+        'Bu maçta oyuncu değilsiniz.',
+        {
+          context: 'GameService',
+          matchId: payload.matchId,
+          userId,
+          socketId,
+          metadata: { pitIndex: payload.pitIndex, reason: 'INVALID_PLAYER' },
+        },
+      );
       return Promise.resolve({
         valid: false,
         reason: 'Bu maçta oyuncu değilsiniz.',
@@ -353,6 +452,18 @@ export class GameService {
     }
 
     if (room.currentPlayer !== playerIndex) {
+      this.appLogger?.warn('GAME_MOVE_REJECTED', 'Sıra sizde değil.', {
+        context: 'GameService',
+        matchId: payload.matchId,
+        userId,
+        socketId,
+        metadata: {
+          pitIndex: payload.pitIndex,
+          reason: 'NOT_YOUR_TURN',
+          currentPlayer: room.currentPlayer,
+          playerIndex,
+        },
+      });
       return Promise.resolve({
         valid: false,
         reason: 'Sıra sizde değil.',
@@ -365,6 +476,17 @@ export class GameService {
     const playerEndPit = isP1 ? 5 : 12;
 
     if (payload.pitIndex < playerStartPit || payload.pitIndex > playerEndPit) {
+      this.appLogger?.warn(
+        'GAME_MOVE_REJECTED',
+        'Kendi bölgenizdeki bir kuyudan hamle yapmalısınız.',
+        {
+          context: 'GameService',
+          matchId: payload.matchId,
+          userId,
+          socketId,
+          metadata: { pitIndex: payload.pitIndex, reason: 'OUT_OF_RANGE' },
+        },
+      );
       return Promise.resolve({
         valid: false,
         reason: 'Kendi bölgenizdeki bir kuyudan hamle yapmalısınız.',
@@ -373,6 +495,13 @@ export class GameService {
     }
 
     if (room.board[payload.pitIndex] === 0) {
+      this.appLogger?.warn('GAME_MOVE_REJECTED', 'Seçilen kuyu boş.', {
+        context: 'GameService',
+        matchId: payload.matchId,
+        userId,
+        socketId,
+        metadata: { pitIndex: payload.pitIndex, reason: 'EMPTY_PIT' },
+      });
       return Promise.resolve({
         valid: false,
         reason: 'Seçilen kuyu boş.',
@@ -392,19 +521,47 @@ export class GameService {
       });
     }
 
+    if (room.isFinishing) {
+      throw new BadRequestException({
+        code: 'MATCH_FINISHING',
+        message: 'Maç sonlandırılıyor.',
+      });
+    }
+
     // Aktif turn timer'ı sıfırla
     if (room.timer) {
       clearTimeout(room.timer);
       room.timer = null;
     }
 
+    const movingPlayerIndex = room.currentPlayer;
     const movingPlayerId =
-      room.currentPlayer === 0 ? room.player1Id : room.player2Id;
+      movingPlayerIndex === 0 ? room.player1Id : room.player2Id;
+    const stoneCount = room.board[payload.pitIndex];
     const engineResult = this.gameEngine.processMove(
       room.board,
       payload.pitIndex,
-      room.currentPlayer,
+      movingPlayerIndex,
     );
+
+    const lastMove: LastMoveSummary = {
+      pitIndex: payload.pitIndex,
+      stoneCount,
+      player: movingPlayerIndex,
+      extraTurn: engineResult.extraTurn,
+      ...(engineResult.capturedPits
+        ? { capturedPits: engineResult.capturedPits }
+        : {}),
+    };
+
+    // Atomik bellek güncellemesi (await öncesinde yarış durumu koruması)
+    room.board = engineResult.newBoard;
+    room.currentPlayer = engineResult.nextPlayer;
+    room.seq += 1;
+    room.lastMove = lastMove;
+    if (engineResult.gameOver) {
+      room.isFinishing = true;
+    }
 
     // Hamle geçmişini veritabanına kaydet
     try {
@@ -416,12 +573,19 @@ export class GameService {
           boardState: JSON.stringify(engineResult.newBoard),
         },
       });
-    } catch {
-      // Hata durumunda loglanır, ancak oyunu bozmamak için kesinti yapılmaz
+    } catch (error) {
+      this.appLogger?.error(
+        'MOVE_HISTORY_PERSIST_FAILED',
+        'Hamle geçmişi veritabanına kaydedilemedi',
+        error,
+        {
+          context: 'GameService',
+          matchId: room.matchId,
+          userId: movingPlayerId,
+          metadata: { pitIndex: payload.pitIndex, seq: room.seq },
+        },
+      );
     }
-
-    room.board = engineResult.newBoard;
-    room.currentPlayer = engineResult.nextPlayer;
 
     let p1EloChange: number | undefined;
     let p2EloChange: number | undefined;
@@ -483,6 +647,10 @@ export class GameService {
       newBoard: room.board,
       nextPlayerId,
       gameOver: engineResult.gameOver,
+      seq: room.seq,
+      lastMove,
+      player1Id: room.player1Id,
+      player2Id: room.player2Id,
       winnerId,
       p1EloChange,
       p2EloChange,
@@ -494,7 +662,8 @@ export class GameService {
     timedOutPlayerId: string,
   ): Promise<void> {
     const room = this.rooms.get(matchId);
-    if (!room) return;
+    if (!room || room.isFinishing) return;
+    room.isFinishing = true;
 
     const isP1 = timedOutPlayerId === room.player1Id;
     const opponentId = isP1 ? room.player2Id : room.player1Id;
@@ -518,8 +687,13 @@ export class GameService {
           finalBoard: room.board,
         });
       }
-    } catch {
-      // Hata durumunda logla
+    } catch (error) {
+      this.appLogger?.error(
+        'GAME_TIMEOUT_ERROR',
+        'Hamle süresi dolumu işlenirken hata oluştu',
+        error,
+        { context: 'GameService', matchId, userId: timedOutPlayerId },
+      );
     } finally {
       this.finishedMatches.set(room.matchId, {
         matchId: room.matchId,
@@ -544,6 +718,24 @@ export class GameService {
     const room = this.rooms.get(matchId);
     if (!room) return;
 
+    if (
+      forfeitingPlayerId !== room.player1Id &&
+      forfeitingPlayerId !== room.player2Id
+    ) {
+      this.appLogger?.warn(
+        'UNAUTHORIZED_ABANDON_ATTEMPT',
+        'Yetkisiz maç terk etme girişimi engellendi',
+        { context: 'GameService', matchId, userId: forfeitingPlayerId },
+      );
+      throw new BadRequestException({
+        code: 'INVALID_PLAYER',
+        message: 'Bu maçta oyuncu değilsiniz.',
+      });
+    }
+
+    if (room.isFinishing) return;
+    room.isFinishing = true;
+
     const isP1 = forfeitingPlayerId === room.player1Id;
     const opponentId = isP1 ? room.player2Id : room.player1Id;
     const resultOption = isP1 ? 'p1_forfeit' : 'p2_forfeit';
@@ -566,8 +758,13 @@ export class GameService {
           finalBoard: room.board,
         });
       }
-    } catch {
-      // log error
+    } catch (error) {
+      this.appLogger?.error(
+        'GAME_ABANDON_ERROR',
+        'Maç terk etme işlenirken hata oluştu',
+        error,
+        { context: 'GameService', matchId, userId: forfeitingPlayerId },
+      );
     } finally {
       this.finishedMatches.set(room.matchId, {
         matchId: room.matchId,
@@ -864,7 +1061,10 @@ export class GameService {
       room.timer = null;
     }
     if (room.turnExpiresAt) {
-      room.turnTimeLeft = Math.max(0, room.turnExpiresAt - Date.now());
+      room.turnTimeLeft = Math.max(
+        1,
+        Math.ceil((room.turnExpiresAt - Date.now()) / 1000),
+      );
     }
   }
 
@@ -873,11 +1073,7 @@ export class GameService {
       clearTimeout(room.timer);
     }
 
-    const limit = this.getTurnTimeLimit();
-    const msLeft = Math.max(
-      100,
-      room.turnTimeLeft * (room.turnTimeLeft <= limit ? 1000 : 1),
-    );
+    const msLeft = Math.max(100, room.turnTimeLeft * 1000);
     room.turnExpiresAt = Date.now() + msLeft;
 
     room.timer = setTimeout(() => {
@@ -915,7 +1111,8 @@ export class GameService {
     disconnectedUserId: string,
   ): Promise<void> {
     const room = this.rooms.get(matchId);
-    if (!room) return;
+    if (!room || room.isFinishing) return;
+    room.isFinishing = true;
 
     const isP1 = disconnectedUserId === room.player1Id;
     const opponentId = isP1 ? room.player2Id : room.player1Id;
@@ -939,10 +1136,27 @@ export class GameService {
           finalBoard: room.board,
         });
       }
-    } catch {
-      // log error
+    } catch (error) {
+      this.appLogger?.error(
+        'GAME_DISCONNECT_TIMEOUT_ERROR',
+        'Bağlantı kopma zaman aşımı işlenirken hata oluştu',
+        error,
+        { context: 'GameService', matchId, userId: disconnectedUserId },
+      );
     } finally {
+      this.finishedMatches.set(room.matchId, {
+        matchId: room.matchId,
+        player1Id: room.player1Id,
+        player2Id: room.player2Id,
+        player1Username: room.player1Username,
+        player2Username: room.player2Username,
+        player1SocketId: room.player1SocketId,
+        player2SocketId: room.player2SocketId,
+        offer: null,
+        isCreatingRematch: false,
+      });
       this.cleanUpRoom(matchId);
+      this.notifyMatchFinished(room.matchId, opponentId);
     }
   }
 }

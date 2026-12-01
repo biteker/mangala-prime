@@ -85,14 +85,12 @@ describe('EloService - Veritabanı Entegrasyon Testleri (Mocked)', () => {
       .mockResolvedValueOnce({
         id: 'p1',
         eloScore: 1000,
-        matchesAsP1: [],
-        matchesAsP2: Array(10).fill({}),
+        _count: { matchesAsP1: 0, matchesAsP2: 10 },
       })
       .mockResolvedValueOnce({
         id: 'p2',
         eloScore: 1000,
-        matchesAsP1: Array(10).fill({}),
-        matchesAsP2: [],
+        _count: { matchesAsP1: 10, matchesAsP2: 0 },
       });
 
     const result = await service.updateEloScores(
@@ -120,14 +118,12 @@ describe('EloService - Veritabanı Entegrasyon Testleri (Mocked)', () => {
       .mockResolvedValueOnce({
         id: 'p1',
         eloScore: 1000,
-        matchesAsP1: [],
-        matchesAsP2: [],
+        _count: { matchesAsP1: 0, matchesAsP2: 0 },
       })
       .mockResolvedValueOnce({
         id: 'p2',
         eloScore: 1000,
-        matchesAsP1: [],
-        matchesAsP2: [],
+        _count: { matchesAsP1: 0, matchesAsP2: 0 },
       });
 
     const result = await service.updateEloScores(
@@ -154,14 +150,12 @@ describe('EloService - Veritabanı Entegrasyon Testleri (Mocked)', () => {
       .mockResolvedValueOnce({
         id: 'p1',
         eloScore: 1000,
-        matchesAsP1: [],
-        matchesAsP2: [],
+        _count: { matchesAsP1: 0, matchesAsP2: 0 },
       })
       .mockResolvedValueOnce({
         id: 'p2',
         eloScore: 1000,
-        matchesAsP1: [],
-        matchesAsP2: [],
+        _count: { matchesAsP1: 0, matchesAsP2: 0 },
       });
 
     const result = await service.updateEloScores(
@@ -188,14 +182,12 @@ describe('EloService - Veritabanı Entegrasyon Testleri (Mocked)', () => {
       .mockResolvedValueOnce({
         id: 'p1',
         eloScore: 110,
-        matchesAsP1: [],
-        matchesAsP2: Array(10).fill({}),
+        _count: { matchesAsP1: 0, matchesAsP2: 10 },
       })
       .mockResolvedValueOnce({
         id: 'p2',
         eloScore: 110,
-        matchesAsP1: Array(10).fill({}),
-        matchesAsP2: [],
+        _count: { matchesAsP1: 10, matchesAsP2: 0 },
       });
 
     const result = await service.updateEloScores(
@@ -206,5 +198,68 @@ describe('EloService - Veritabanı Entegrasyon Testleri (Mocked)', () => {
     );
 
     expect(result.p1EloChange).toBe(-10);
+  });
+
+  it('should_assign_winner_correctly_on_friendly_forfeit_and_use_count', async () => {
+    const matchMock = prismaMock.match as Record<string, jest.Mock>;
+    const userMock = prismaMock.user as Record<string, jest.Mock>;
+
+    matchMock.findUnique.mockResolvedValue({
+      id: 'match-friendly',
+      isFriendly: true,
+    });
+
+    userMock.findUnique
+      .mockResolvedValueOnce({
+        id: 'p1',
+        eloScore: 1000,
+        _count: { matchesAsP1: 2, matchesAsP2: 3 },
+      })
+      .mockResolvedValueOnce({
+        id: 'p2',
+        eloScore: 1000,
+        _count: { matchesAsP1: 1, matchesAsP2: 4 },
+      });
+
+    await service.updateEloScores('match-friendly', 'p1', 'p2', 'p1_forfeit');
+
+    expect(matchMock.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'match-friendly' },
+        data: expect.objectContaining({
+          status: 'ABANDONED',
+          winnerId: 'p2',
+          p1EloChange: 0,
+          p2EloChange: 0,
+        }) as Record<string, unknown>,
+      }),
+    );
+
+    matchMock.update.mockClear();
+    userMock.findUnique
+      .mockResolvedValueOnce({
+        id: 'p1',
+        eloScore: 1000,
+        _count: { matchesAsP1: 2, matchesAsP2: 3 },
+      })
+      .mockResolvedValueOnce({
+        id: 'p2',
+        eloScore: 1000,
+        _count: { matchesAsP1: 1, matchesAsP2: 4 },
+      });
+
+    await service.updateEloScores('match-friendly', 'p1', 'p2', 'p2_forfeit');
+
+    expect(matchMock.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'match-friendly' },
+        data: expect.objectContaining({
+          status: 'ABANDONED',
+          winnerId: 'p1',
+          p1EloChange: 0,
+          p2EloChange: 0,
+        }) as Record<string, unknown>,
+      }),
+    );
   });
 });

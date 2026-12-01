@@ -227,15 +227,17 @@ Kuyruk zaman aşımı: **120 saniye**
 | Event | Yön | Payload |
 |-------|-----|---------|
 | `game:move` | C→S | `{ matchId, pitIndex }` |
-| `game:state_update` | S→C | `{ board, nextPlayerId, turnTimeLeft }` |
+| `game:state_update` | S→C | `{ matchId, board, nextPlayerId, turnTimeLeft, player1Id, player2Id, seq, lastMove }` |
 | `game:match_found` | S→C | `{ matchId, opponentUsername, opponentElo, yourColor: 0 \| 1 }` |
 | `game:game_over` | S→C | `{ matchId, winnerId, reason: GameEndReason, p1EloChange, p2EloChange, finalBoard }` |
 | `game:error` | S→C | `{ error: { code, message }, board? }` |
 | `game:player_disconnected` | S→C | `{ playerId, reconnectWindowSecs: 60 }` |
 | `game:reconnect` | C→S | `{ matchId }` |
-| `game:reconnect_ack` | S→C | `{ board, nextPlayerId, turnTimeLeft, matchId, opponentUsername }` |
+| `game:reconnect_ack` | S→C | `{ board, nextPlayerId, turnTimeLeft, matchId, opponentUsername, yourColor, player1Id, player2Id, seq, tournamentId?, setNumber?, setsPerMatch? }` |
+| `game:tournament_next_set` | S→C | `{ oldMatchId, newMatchId, tournamentId, setNumber, setsPerMatch, player1Id, player2Id }` |
 | `game:chat_toggle` | C→S | `{ matchId, chatEnabled }` |
 | `game:message` | C→S | `{ matchId, message, type: 'text' \| 'preset' }` |
+| `game:client_diagnostic` | C→S | `ClientDiagnosticPayload` (`event`, `level`, `message`, `matchId?`, `seq?`, ...) |
 
 ### 7.3 Kopma Tolerans Protokolü
 
@@ -444,6 +446,12 @@ Gerçek Skor: Galibiyet=1.0 | Beraberlik=0.5 | Yenilgi=0.0
 }
 ```
 
+### 13.4 Merkezi Loglama ve İstemci Tanılama (`K-8` / `T-29`)
+
+- `AppLoggerService`: `stdout/stderr` üzerine yapılandırılmış JSON (`production`) veya okunabilir tek satır (`development`) basar; `password`, `token`, `secret`, `cookie`, `authorization` alanlarını `'[REDACTED]'` olarak maskeler.
+- **Ring Buffer:** Yalnızca `WARN` ve `ERROR` seviyesindeki son **200** kaydı bellekte tutar (`GET /api/admin/logs`, `DELETE /api/admin/logs`).
+- **İstemci Tanılama:** `game:client_diagnostic` WS olayı ve `POST /api/diagnostics/client-log` HTTP ucu üzerinden gelen tarayıcı anomalileri `context: 'Client'` olarak kaydedilir.
+
 ---
 
 ## Bölüm 14 — Tam REST API Sözleşmesi
@@ -552,11 +560,17 @@ Gerçek Skor: Galibiyet=1.0 | Beraberlik=0.5 | Yenilgi=0.0
     /adapters/configured-io.adapter.ts      ← Birleşik HTTP + WS CORS adaptörü (K-2 / T-04)
     /config/app-config.ts                   ← Tipli ortam değişkenleri ve fail-fast doğrulama (K-2 / T-01)
     /config/config.module.ts
+    /dto/client-diagnostic.dto.ts         ← İstemci tanılama payload doğrulama DTO'su (T-29)
     /filters/http-exception.filter.ts
     /filters/ws-exception.filter.ts
     /filters/error-code.util.ts             ← Tip daraltmalı hata kodu çıkarıcı (T-06)
     /guards/sliding-window-limiter.ts       ← Saf WebSocket rate limiter (K-2 / T-05)
+    /guards/school-ip-cache.service.ts      ← 60sn TTL güvenilir okul IP önbelleği (K-10 / T-33)
+    /guards/school-ip-cache.module.ts
+    /guards/user-or-ip-throttler.guard.ts   ← userId + TrustedSchoolIp 10x HTTP rate limiter (K-10 / T-33)
     /interceptors/response.interceptor.ts
+    /logger/app-logger.service.ts           ← Merkezi JSON loglama + 200 kayıt Ring Buffer (K-8 / T-29)
+    /logger/app-logger.module.ts
     /prisma/prisma.service.ts
     /prisma/prisma.module.ts
 ```

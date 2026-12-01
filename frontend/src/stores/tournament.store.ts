@@ -24,6 +24,7 @@ const getSocketUrl = (): string => {
 const EMPTY_ACTIVE_STATUS: MyActiveTournamentStatusResponse = {
   hasActiveTournamentMatch: false,
   isLockedInTournament: false,
+  isPreparingNextSet: false,
   activeTournamentId: null,
   activeTournamentName: null,
   activeTournamentStatus: null,
@@ -43,6 +44,7 @@ interface TournamentState {
   updateCounter: number;
   hasActiveTournamentMatch: boolean;
   isLockedInTournament: boolean;
+  isPreparingNextSet: boolean;
   activeTournamentId: string | null;
   activeTournamentName: string | null;
   activeTournamentStatus: TournamentStatus | null;
@@ -68,6 +70,7 @@ export const useTournamentStore = create<TournamentState>((set, get) => ({
   lastUpdateEvent: null,
   updateCounter: 0,
   ...EMPTY_ACTIVE_STATUS,
+  isPreparingNextSet: false,
 
   connectTournament: () => {
     const state = get();
@@ -86,7 +89,7 @@ export const useTournamentStore = create<TournamentState>((set, get) => ({
 
     const newSocket = io(`${getSocketUrl()}/tournament`, {
       auth: { token },
-      transports: ['websocket'],
+      transports: ['websocket', 'polling'],
     });
 
     newSocket.on('connect', () => {
@@ -134,6 +137,7 @@ export const useTournamentStore = create<TournamentState>((set, get) => ({
         set({
           hasActiveTournamentMatch: true,
           isLockedInTournament: true,
+          isPreparingNextSet: false,
           activeTournamentId: payload.tournamentId,
           activeTournamentStatus: 'IN_PROGRESS',
           currentRound: payload.round,
@@ -145,34 +149,26 @@ export const useTournamentStore = create<TournamentState>((set, get) => ({
 
         const gameState = useGameStore.getState();
 
-        // Zaten bu maçtaysa tekrar başlatma
+        // Zaten bu maçtaysa tekrar başlatma (idempotency)
         if (gameState.matchId === payload.matchId) {
           void get().refreshMyActiveStatus();
           return;
         }
 
-        // Oyuncu 1. set bitiş ekranındaysa 2. set modal akışını besle, oyunu zorla kesme
-        if (
-          payload.setNumber > 1 &&
-          gameState.tournamentId === payload.tournamentId &&
-          gameState.matchId !== null &&
-          gameState.matchId !== payload.matchId
-        ) {
-          useGameStore.setState({
-            nextTournamentMatchId: payload.matchId,
-            tournamentId: payload.tournamentId,
-            tournamentSetsPerMatch: payload.setsPerMatch,
-          });
-          void get().refreshMyActiveStatus();
-          return;
-        }
+        const myUserId = useAuthStore.getState().user?.id;
+        const resolvedColor =
+          myUserId && payload.player1Id === myUserId
+            ? 0
+            : myUserId && payload.player2Id === myUserId
+              ? 1
+              : null;
 
         useLobbyStore.getState().leaveQueue();
         useGameStore.getState().connectGame(payload.matchId);
         useGameStore.setState({
           opponentUsername: payload.opponentUsername,
           opponentElo: null,
-          yourColor: null,
+          yourColor: resolvedColor,
           tournamentId: payload.tournamentId,
           tournamentSetNumber: payload.setNumber,
           tournamentSetsPerMatch: payload.setsPerMatch,
@@ -201,6 +197,7 @@ export const useTournamentStore = create<TournamentState>((set, get) => ({
       lastUpdateEvent: null,
       updateCounter: 0,
       ...EMPTY_ACTIVE_STATUS,
+      isPreparingNextSet: false,
     });
   },
 
@@ -240,6 +237,7 @@ export const useTournamentStore = create<TournamentState>((set, get) => ({
       set({
         hasActiveTournamentMatch: status.hasActiveTournamentMatch,
         isLockedInTournament: status.isLockedInTournament,
+        isPreparingNextSet: Boolean(status.isPreparingNextSet),
         activeTournamentId: status.activeTournamentId,
         activeTournamentName: status.activeTournamentName,
         activeTournamentStatus: status.activeTournamentStatus,

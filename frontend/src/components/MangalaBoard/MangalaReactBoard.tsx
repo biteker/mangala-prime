@@ -22,6 +22,7 @@ interface MangalaReactBoardProps {
   p2Info: PlayerInfo;
   lastMove?: LastMoveDetails | null;
   yourColor?: number | null;
+  forceSyncNonce?: number;
   onPitClicked?: (pitIndex: number) => void;
   onAnimationComplete?: () => void;
 }
@@ -42,6 +43,7 @@ export const MangalaReactBoard: React.FC<MangalaReactBoardProps> = ({
   p2Info,
   lastMove = null,
   yourColor = 0,
+  forceSyncNonce = 0,
   onPitClicked,
   onAnimationComplete
 }) => {
@@ -51,6 +53,27 @@ export const MangalaReactBoard: React.FC<MangalaReactBoardProps> = ({
 
   const onPitClickedRef = useRef(onPitClicked);
   const onAnimationCompleteRef = useRef(onAnimationComplete);
+  const latestPropsRef = useRef({
+    boardState,
+    isMyTurn,
+    clickablePits,
+    p1Info,
+    p2Info,
+    lastMove,
+    yourColor,
+  });
+
+  useEffect(() => {
+    latestPropsRef.current = {
+      boardState,
+      isMyTurn,
+      clickablePits,
+      p1Info,
+      p2Info,
+      lastMove,
+      yourColor,
+    };
+  }, [boardState, isMyTurn, clickablePits, p1Info, p2Info, lastMove, yourColor]);
 
   useEffect(() => {
     onPitClickedRef.current = onPitClicked;
@@ -103,34 +126,45 @@ export const MangalaReactBoard: React.FC<MangalaReactBoardProps> = ({
         containerRef.current.appendChild(app.canvas);
       }
 
-      // Initialize the Board container
-      board = new MangalaBoard(yourColor ?? 0);
+      const latest = latestPropsRef.current;
+
+      // Initialize the Board container using latest props
+      board = new MangalaBoard(latest.yourColor ?? 0);
       app.stage.addChild(board);
 
       // Store references
       boardRef.current = board;
       appRef.current = app;
 
-      // Sync initial data
-      board.setPlayerInfo(p1Info, p2Info);
-      board.setInteractive(isMyTurn, clickablePits);
-      board.initializeBoard(boardState);
-
       // Event handlers
       board.onPitClicked = (idx) => {
         if (onPitClickedRef.current) onPitClickedRef.current(idx);
       };
-      
+
       board.onAnimationComplete = () => {
         if (onAnimationCompleteRef.current) onAnimationCompleteRef.current();
       };
+
+      // Sync latest data after async init
+      board.setPlayerInfo(latest.p1Info, latest.p2Info);
+      board.setInteractive(latest.isMyTurn, latest.clickablePits);
+
+      if (latest.lastMove && arraysEqual(latest.lastMove.nextState, latest.boardState)) {
+        board.updateBoardState(latest.boardState, {
+          startPit: latest.lastMove.startPit,
+          steps: latest.lastMove.steps,
+        });
+      } else {
+        board.initializeBoard(latest.boardState);
+        onAnimationCompleteRef.current?.();
+      }
 
       // Responsive Resize
       handleResizeWithDelay();
       window.addEventListener('resize', handleResizeWithDelay);
     };
 
-    init();
+    void init();
 
     return () => {
       isDestroyed = true;
@@ -152,9 +186,16 @@ export const MangalaReactBoard: React.FC<MangalaReactBoardProps> = ({
       boardRef.current = null;
       appRef.current = null;
     };
-  }, [yourColor]);
+  }, []);
 
-  // 2. React to Board State changes
+  // 2. React to Perspective / Player Info changes without recreating WebGL
+  useEffect(() => {
+    if (!boardRef.current) return;
+    boardRef.current.setPerspective(yourColor ?? 0);
+    boardRef.current.setPlayerInfo(p1Info, p2Info);
+  }, [yourColor, p1Info, p2Info]);
+
+  // 3. React to Board State changes
   useEffect(() => {
     if (!boardRef.current) return;
 
@@ -168,17 +209,17 @@ export const MangalaReactBoard: React.FC<MangalaReactBoardProps> = ({
     }
   }, [boardState, lastMove]);
 
-  // 3. React to Turn / Interactive clickable pits changes
+  // 4. React to forceSync signal from Watchdog
+  useEffect(() => {
+    if (!boardRef.current || forceSyncNonce === 0) return;
+    boardRef.current.forceSync(latestPropsRef.current.boardState);
+  }, [forceSyncNonce]);
+
+  // 5. React to Turn / Interactive clickable pits changes
   useEffect(() => {
     if (!boardRef.current) return;
     boardRef.current.setInteractive(isMyTurn, clickablePits);
   }, [isMyTurn, clickablePits]);
-
-  // 4. React to Player Info changes
-  useEffect(() => {
-    if (!boardRef.current) return;
-    boardRef.current.setPlayerInfo(p1Info, p2Info);
-  }, [p1Info, p2Info]);
 
   return (
     <div 

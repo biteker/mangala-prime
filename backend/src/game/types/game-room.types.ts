@@ -1,4 +1,4 @@
-import { BoardState, Player } from '@mangala/shared';
+import { BoardState, LastMoveSummary, Player } from '@mangala/shared';
 
 export interface TournamentRoomMeta {
   tournamentId: string;
@@ -20,6 +20,9 @@ export interface GameRoom {
   turnTimeLeft: number;
   p1ChatEnabled: boolean;
   p2ChatEnabled: boolean;
+  seq: number;
+  lastMove: LastMoveSummary | null;
+  isFinishing?: boolean;
   turnExpiresAt?: number;
   tournamentMeta?: TournamentRoomMeta;
 }

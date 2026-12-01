@@ -71,6 +71,8 @@ export class MangalaBoard extends PIXI.Container {
     nextBoard: number[];
     moveDetails: { startPit: number; steps: number[] };
   }> = [];
+  private readonly activeTimelines = new Set<gsap.core.Timeline>();
+  private readonly allVisualStones = new Set<VisualStone>();
   
   // Physics Ticker & Destruction Guard
   private tickerActive: boolean = false;
@@ -366,6 +368,27 @@ export class MangalaBoard extends PIXI.Container {
     this.addChild(this.boardGraphics);
 
     // 4. Draw Pit wells and Treasury slots
+    this.drawPitsAndGlows();
+  }
+
+  private drawPitsAndGlows(): void {
+    for (const pitContainer of this.pitContainers) {
+      if (pitContainer) {
+        this.removeChild(pitContainer);
+        pitContainer.destroy({ children: true });
+      }
+    }
+    this.pitContainers = [];
+
+    for (const glow of this.pitGlows) {
+      if (glow) {
+        gsap.killTweensOf(glow);
+        this.removeChild(glow);
+        glow.destroy();
+      }
+    }
+    this.pitGlows = [];
+
     for (let i = 0; i < 14; i++) {
       const b = this.pitBoundaries[i];
       const center = this.pitCenters[i];
@@ -770,6 +793,9 @@ export class MangalaBoard extends PIXI.Container {
     while (surplusPool.length > 0) {
       const stone = surplusPool.pop();
       if (stone) {
+        this.allVisualStones.delete(stone);
+        gsap.killTweensOf(stone);
+        gsap.killTweensOf(stone.container);
         this.removeChild(stone.container);
         stone.container.destroy({ children: true });
       }
@@ -845,7 +871,71 @@ export class MangalaBoard extends PIXI.Container {
     };
 
     this.stonesInPits[pitIndex].push(vStone);
+    this.allVisualStones.add(vStone);
     return vStone;
+  }
+
+  private killAllActiveAnimations(): void {
+    for (const tl of this.activeTimelines) {
+      tl.kill();
+    }
+    this.activeTimelines.clear();
+
+    for (const stone of this.allVisualStones) {
+      gsap.killTweensOf(stone);
+      if (stone.container) {
+        gsap.killTweensOf(stone.container);
+      }
+    }
+
+    for (const glow of this.pitGlows) {
+      if (glow) {
+        gsap.killTweensOf(glow);
+        glow.alpha = 0;
+        glow.visible = false;
+      }
+    }
+
+    this.clearPredictivePath();
+  }
+
+  public forceSync(targetBoard: number[]): void {
+    if (this.isDestroyed) return;
+    this.killAllActiveAnimations();
+    this.pendingAnimations = [];
+    this.isAnimating = false;
+    this.initializeBoard(targetBoard);
+  }
+
+  public setPerspective(newPerspective: number): void {
+    if (this.perspective === newPerspective || this.isDestroyed) return;
+    this.killAllActiveAnimations();
+    this.pendingAnimations = [];
+    this.isAnimating = false;
+    this.perspective = newPerspective;
+    this.setupLayout();
+    this.drawPitsAndGlows();
+
+    for (let pitIdx = 0; pitIdx < 14; pitIdx++) {
+      const stones = this.stonesInPits[pitIdx];
+      if (stones.length > 0) {
+        const boundary = this.pitBoundaries[pitIdx];
+        const packedPositions = packStonesStatically(
+          stones.length,
+          boundary,
+          STONE_RADIUS,
+        );
+        for (let idx = 0; idx < stones.length; idx++) {
+          stones[idx].x = packedPositions[idx].x;
+          stones[idx].y = packedPositions[idx].y;
+          stones[idx].vx = 0;
+          stones[idx].vy = 0;
+          stones[idx].isSleeping = true;
+        }
+      }
+    }
+
+    this.syncStonesVisuals();
   }
 
   /**
@@ -866,6 +956,9 @@ export class MangalaBoard extends PIXI.Container {
             steps: [...moveDetails.steps]
           }
         });
+      } else {
+        this.forceSync(nextBoard);
+        this.onAnimationComplete?.();
       }
       return;
     }
@@ -901,7 +994,12 @@ export class MangalaBoard extends PIXI.Container {
     soundManager.playGather();
 
     // 1. Gather all stones and lift them up visually
-    const tl = gsap.timeline();
+    const tl = gsap.timeline({
+      onComplete: () => {
+        this.activeTimelines.delete(tl);
+      },
+    });
+    this.activeTimelines.add(tl);
     
     // Sort stones slightly so they lift in sequence
     const gatheredStones = [...startStones];
@@ -1059,7 +1157,12 @@ export class MangalaBoard extends PIXI.Container {
 
     soundManager.playTreasuryCapture();
 
-    const captureTl = gsap.timeline();
+    const captureTl = gsap.timeline({
+      onComplete: () => {
+        this.activeTimelines.delete(captureTl);
+      },
+    });
+    this.activeTimelines.add(captureTl);
     const flightDuration = 0.42;
 
     capturedStones.forEach((stone, idx) => {
@@ -1182,6 +1285,9 @@ export class MangalaBoard extends PIXI.Container {
     for (let i = 0; i < 14; i++) {
       this.stonesInPits[i].forEach((stone) => {
         if (!stone || !stone.container || this.isDestroyed) return;
+        if (stone.container.parent !== this || this.getChildIndex(stone.container) < this.children.length - 1) {
+          this.addChild(stone.container);
+        }
         stone.container.x = stone.x;
         stone.container.y = stone.y;
         stone.flightZ = 0;
@@ -1265,21 +1371,11 @@ export class MangalaBoard extends PIXI.Container {
     this.isDestroyed = true;
     this.stopPhysicsTicker();
 
-    // Kill all GSAP tweens on board elements
+    // Kill all GSAP timelines, stone tweens, and board tweens
     gsap.killTweensOf(this);
-    this.pitGlows.forEach((g) => {
-      if (g) gsap.killTweensOf(g);
-    });
-    this.pathDots.forEach((d) => {
-      if (d) gsap.killTweensOf(d);
-    });
-    this.stonesInPits.forEach((pit) => {
-      pit.forEach((s) => {
-        if (s?.container) {
-          gsap.killTweensOf(s.container);
-        }
-      });
-    });
+    this.killAllActiveAnimations();
+    this.allVisualStones.clear();
+    this.pendingAnimations = [];
 
     super.destroy(options);
   }

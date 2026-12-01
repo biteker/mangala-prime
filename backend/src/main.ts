@@ -8,6 +8,7 @@ import { AppModule } from './app.module';
 import { ValidationPipe } from '@nestjs/common';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter';
 import { ResponseInterceptor } from './common/interceptors/response.interceptor';
+import { AppLoggerService } from './common/logger/app-logger.service';
 import { loadAppConfig, AppConfig } from './common/config/app-config';
 import { ConfiguredIoAdapter } from './common/adapters/configured-io.adapter';
 import cookieParser from 'cookie-parser';
@@ -72,7 +73,7 @@ async function bootstrap(): Promise<void> {
     }),
   );
 
-  app.useGlobalFilters(new HttpExceptionFilter());
+  app.useGlobalFilters(new HttpExceptionFilter(app.get(AppLoggerService)));
   app.useGlobalInterceptors(new ResponseInterceptor());
 
   await app.listen(config.port, '0.0.0.0');

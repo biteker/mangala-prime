@@ -1,6 +1,6 @@
 # Projenin Anlık Durumu
 
-Aktif Branch: feature/tournament-flow-and-theme-lock
+Aktif Branch: feature/tournament-set2-lock-and-logging
 
 ---
 
@@ -8,7 +8,7 @@ Aktif Branch: feature/tournament-flow-and-theme-lock
 
 ```
 Faz 1 MVP: ██████████ %100
-Yayın Hazırlığı: ██████████ %100 (Faz A–F tamamlandı: T-01…T-28 ✅)
+Yayın Hazırlığı: ██████████ %100 (Faz A–G tamamlandı: T-01…T-33 ✅)
 ```
 
 ---
@@ -79,10 +79,12 @@ Yayın Hazırlığı: ██████████ %100 (Faz A–F tamamlandı
 ---
 
 ## Tamamlanan Son Oturum
-Oturum 2026-11-26 — Turnuva Tur Sonu Yönlendirme Düzeltmesi, Global Turnuva Soketi ve Katı Kilit (Hard Lock)
+Oturum 2026-12-01 — Faz G (T-29…T-33): Turnuva 2. Set Kilitlenmesi, Senkron Geçiş, Yetki/Atomiklik Sertleştirmesi, Okul Ağı Rate-Limit ve Merkezi Loglama
 
 ### Yapılanlar
-- `GamePage.tsx` (`exitGameTo`, `isExitingGameRef`, `!matchId` rota koruması) ve `game.store.ts` (`game:tournament_next_set` set 1 durumu korunumu & stale koruması) ile tur/maç sonu `#/lobby` yönlendirme hatası ve 2. set erken geçiş hatası düzeltildi.
-- `frontend/src/stores/tournament.store.ts` ile `/tournament` soketi `App.tsx` köküne taşındı; tüm sayfalarda sabit `.tournament-sticky-banner` ve yeni tur başladığında otomatik `#/game` yönlendirmesi sağlandı.
-- Backend (`TournamentService`, `LobbyService`, `GameService`) ve frontend (`LobbyPage.tsx`) üzerinde aktif turnuva katı kilidi (`TOURNAMENT_LOCKED` / `TARGET_IN_TOURNAMENT`, kuyruk/davet tahliyesi ve tüm lobi oyun modlarının kilitlenmesi) uygulandı.
-- 177/177 birim testi (145 backend + 32 frontend), lint (0 error) ve tam monorepo build doğrulandı. Sıradaki adım: `gh auth login` sonrası Faz F branch'lerinin PR/merge süreci.
+- **T-29:** `AppLoggerService` (JSON log + 200 kayıt `WARN`/`ERROR` Ring Buffer + `[REDACTED]` maskeleme), `POST /diagnostics/client-log`, `game:client_diagnostic`, `GET/DELETE /admin/logs` ve `AdminPage.tsx` `📋 Sistem Logları` sekmesi eklendi.
+- **T-30:** `seq` + `lastMove` + `player1Id`/`player2Id` soket sözleşmesi, `userId` tabanlı `validateMove`, `await` öncesi atomik `processMove` + `isFinishing` kilidi, `handleAbandon`/`chat`/`exportCsv` yetki kontrolleri, `freezeTurnTimer` saniye düzeltmesi, `handleDisconnectTimeout` turnuva bildirimi, `LobbyService` çoklu `onMatchFinished` sıfırlaması ve `EloService` friendly forfeit + `_count` düzeltmesi yapıldı.
+- **T-31:** `TournamentService` 5 sn senkron 2. set geçişi (`SET_TRANSITION_DELAY_MS`, `isPreparingNextSet`), `"⚔️ Hemen 2. Sete Geç"` butonunun kaldırılması ve `GamePage.tsx` 6.5 sn yedek kurtarma eklendi.
+- **T-32:** Kalıcı `/game` soketi, `['websocket', 'polling']` transport fallback, WS JWT `restoreSession()` yenileme, `MangalaBoard.ts` (`activeTimelines`, `allVisualStones`, `forceSync`, `setPerspective`), `MangalaReactBoard.tsx` (`[]` mount + `latestPropsRef`) ve dinamik Animasyon Watchdog tamamlandı.
+- **T-33:** `SchoolIpCacheService` (60 sn TTL) + `UserOrIpThrottlerGuard` (`userId` bazlı kota + `TrustedSchoolIp` 10x limit) ve `docs/spec.md` güncellemesi tamamlandı.
+- 193/193 birim testi (159 backend + 34 frontend), `npm run lint` (0 hata) ve tam monorepo `npm run build` doğrulandı.

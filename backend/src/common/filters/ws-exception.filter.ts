@@ -4,10 +4,12 @@ import {
   HttpException,
   HttpStatus,
   Logger,
+  Optional,
 } from '@nestjs/common';
 import { BaseWsExceptionFilter, WsException } from '@nestjs/websockets';
 import type { Socket } from 'socket.io';
 import { extractErrorCode } from './error-code.util';
+import { AppLoggerService } from '../logger/app-logger.service';
 
 interface StructuredWsErrorPayload {
   readonly code?: unknown;
@@ -21,10 +23,35 @@ const INTERNAL_ERROR_MESSAGE =
 export class WsExceptionFilter extends BaseWsExceptionFilter<unknown> {
   private readonly wsLogger = new Logger(WsExceptionFilter.name);
 
+  constructor(@Optional() private readonly appLogger?: AppLoggerService) {
+    super();
+  }
+
   override catch(exception: unknown, host: ArgumentsHost): void {
     const client = host.switchToWs().getClient<Socket>();
     const eventName = this.resolveEventName(client);
     const errorPayload = this.resolveErrorPayload(exception);
+    const socketData = (client?.data ?? {}) as { userId?: string };
+    const logFields = {
+      context: 'WsExceptionFilter',
+      socketId: client?.id,
+      userId: socketData.userId,
+      errorCode: errorPayload.code,
+      metadata: {
+        namespace: client?.nsp?.name ?? 'unknown',
+      },
+    };
+
+    if (errorPayload.code === 'INTERNAL_ERROR') {
+      this.appLogger?.error(
+        'WS_UNHANDLED_ERROR',
+        errorPayload.message,
+        exception,
+        logFields,
+      );
+    } else {
+      this.appLogger?.warn('WS_EXCEPTION', errorPayload.message, logFields);
+    }
 
     client.emit(eventName, {
       error: errorPayload,

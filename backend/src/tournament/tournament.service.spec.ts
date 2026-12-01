@@ -145,63 +145,103 @@ describe('TournamentService', () => {
   });
 
   it('should_auto_start_set_2_with_swapped_roles_when_set_1_finishes_in_2_set_tournament', async () => {
-    mockPrisma.match.findUnique.mockResolvedValue({
-      id: 'match-set-1',
-      tournament: {
+    jest.useFakeTimers();
+    try {
+      mockPrisma.match.findUnique.mockResolvedValue({
+        id: 'match-set-1',
+        tournament: {
+          id: 't-1',
+          status: 'IN_PROGRESS',
+          currentRound: 1,
+          setsPerMatch: 2,
+          affectsGlobalElo: true,
+        },
+        tournamentPairing: {
+          id: 'pair-1',
+          round: 1,
+          tableNumber: 1,
+          player1Id: 'u1',
+          player2Id: 'u2',
+          setNumber: 1,
+          p1SetWins: 0,
+          p2SetWins: 0,
+          result: 'PENDING',
+        },
+      });
+      mockPrisma.tournamentPairing.update.mockResolvedValue({});
+      mockPrisma.tournamentPairing.findUnique.mockResolvedValue({
+        id: 'pair-1',
+        result: 'PENDING',
+        setNumber: 2,
+      });
+      mockPrisma.tournament.findUnique.mockResolvedValue({
         id: 't-1',
         status: 'IN_PROGRESS',
         currentRound: 1,
-        setsPerMatch: 2,
-        affectsGlobalElo: true,
-      },
-      tournamentPairing: {
-        id: 'pair-1',
-        round: 1,
-        tableNumber: 1,
-        player1Id: 'u1',
-        player2Id: 'u2',
-        setNumber: 1,
-        p1SetWins: 0,
-        p2SetWins: 0,
-        result: 'PENDING',
-      },
-    });
-    mockPrisma.tournamentPairing.update.mockResolvedValue({});
-    mockPrisma.match.create.mockResolvedValue({ id: 'match-set-2' });
-    mockPrisma.user.findMany.mockResolvedValue([
-      { id: 'u1', username: 'ali' },
-      { id: 'u2', username: 'veli' },
-    ]);
+      });
+      mockPrisma.match.create.mockResolvedValue({ id: 'match-set-2' });
+      mockPrisma.user.findMany.mockResolvedValue([
+        { id: 'u1', username: 'ali' },
+        { id: 'u2', username: 'veli' },
+      ]);
 
-    await service.onMatchFinished('match-set-1', 'u1');
+      await service.onMatchFinished('match-set-1', 'u1');
 
-    // Set 2 swaps player1Id and player2Id
-    expect(mockPrisma.match.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        player1Id: 'u2',
-        player2Id: 'u1',
-        isFriendly: false,
-        tournamentId: 't-1',
-        tournamentPairingId: 'pair-1',
-      }) as Record<string, unknown>,
-    });
-    expect(mockGameService.initializeGame).toHaveBeenCalledWith(
-      'match-set-2',
-      'u2',
-      'u1',
-      {
+      // Before 5s elapses, Set 2 must NOT have started yet
+      expect(mockPrisma.match.create).not.toHaveBeenCalled();
+      expect(mockGameService.initializeGame).not.toHaveBeenCalled();
+
+      // During the 5s window, getMyActiveStatus reports isPreparingNextSet: true
+      mockPrisma.match.findFirst.mockResolvedValueOnce(null);
+      mockPrisma.tournamentParticipant.findFirst.mockResolvedValueOnce({
+        tournament: {
+          id: 't-1',
+          name: 'Bahar Kupası',
+          status: 'IN_PROGRESS',
+          currentRound: 1,
+          totalRounds: 3,
+          setsPerMatch: 2,
+        },
+      });
+      const statusDuringDelay = await service.getMyActiveStatus('u1');
+      expect(statusDuringDelay.isPreparingNextSet).toBe(true);
+      expect(statusDuringDelay.isLockedInTournament).toBe(true);
+      expect(statusDuringDelay.activeSetNumber).toBe(2);
+
+      // Advance 5s -> Set 2 starts with swapped P1/P2
+      await jest.advanceTimersByTimeAsync(5000);
+
+      expect(mockPrisma.match.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          player1Id: 'u2',
+          player2Id: 'u1',
+          isFriendly: false,
+          tournamentId: 't-1',
+          tournamentPairingId: 'pair-1',
+        }) as Record<string, unknown>,
+      });
+      expect(mockGameService.initializeGame).toHaveBeenCalledWith(
+        'match-set-2',
+        'u2',
+        'u1',
+        {
+          tournamentId: 't-1',
+          setNumber: 2,
+          setsPerMatch: 2,
+        },
+      );
+      expect(mockGameService.emitTournamentNextSet).toHaveBeenCalledWith({
+        oldMatchId: 'match-set-1',
+        newMatchId: 'match-set-2',
         tournamentId: 't-1',
         setNumber: 2,
         setsPerMatch: 2,
-      },
-    );
-    expect(mockGameService.emitTournamentNextSet).toHaveBeenCalledWith({
-      oldMatchId: 'match-set-1',
-      newMatchId: 'match-set-2',
-      tournamentId: 't-1',
-      setNumber: 2,
-      setsPerMatch: 2,
-    });
+        player1Id: 'u2',
+        player2Id: 'u1',
+      });
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('should_allow_referee_override_and_clean_up_active_match', async () => {
@@ -385,5 +425,88 @@ describe('TournamentService', () => {
 
     expect(res).toEqual({ round: 1, pairingsCreated: 1 });
     expect(lockedCallback).toHaveBeenCalledWith(['u1', 'u2']);
+  });
+
+  it('should_cancel_pending_set_2_when_referee_overrides_during_5s_delay', async () => {
+    jest.useFakeTimers();
+    try {
+      mockPrisma.match.findUnique.mockResolvedValue({
+        id: 'match-set-1',
+        tournament: {
+          id: 't-1',
+          status: 'IN_PROGRESS',
+          currentRound: 1,
+          setsPerMatch: 2,
+          affectsGlobalElo: false,
+        },
+        tournamentPairing: {
+          id: 'pair-cancel',
+          round: 1,
+          tableNumber: 1,
+          player1Id: 'u1',
+          player2Id: 'u2',
+          setNumber: 1,
+          p1SetWins: 0,
+          p2SetWins: 0,
+          result: 'PENDING',
+        },
+      });
+      mockPrisma.tournamentPairing.update.mockResolvedValue({});
+
+      await service.onMatchFinished('match-set-1', 'u1');
+
+      mockPrisma.tournament.findUnique
+        .mockResolvedValueOnce({
+          id: 't-1',
+          createdById: 'teacher-1',
+          status: 'IN_PROGRESS',
+          currentRound: 1,
+          totalRounds: 3,
+        })
+        .mockResolvedValueOnce({
+          id: 't-1',
+          participants: [],
+          pairings: [],
+        })
+        .mockResolvedValueOnce({
+          id: 't-1',
+          status: 'IN_PROGRESS',
+          currentRound: 1,
+          totalRounds: 3,
+        });
+      mockPrisma.tournamentPairing.findUnique.mockResolvedValueOnce({
+        id: 'pair-cancel',
+        tournamentId: 't-1',
+        matches: [],
+      });
+
+      await service.overridePairingResult(
+        't-1',
+        'pair-cancel',
+        OverridePairingResult.P1_WIN,
+        'teacher-1',
+        'TEACHER',
+      );
+
+      await jest.advanceTimersByTimeAsync(5000);
+      expect(mockPrisma.match.create).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('should_reject_knockout_tournament_format', async () => {
+    await expect(
+      service.createTournament(
+        {
+          name: 'Eleme Test',
+          format: 'KNOCKOUT',
+          totalRounds: 3,
+          setsPerMatch: 1,
+          affectsGlobalElo: false,
+        },
+        'teacher-1',
+      ),
+    ).rejects.toThrow('Eleme (Knockout)');
   });
 });

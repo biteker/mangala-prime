@@ -115,7 +115,7 @@ describe('useTournamentStore', () => {
     expect(window.location.hash).toBe('#/game');
   });
 
-  it('should_populate_nextTournamentMatchId_without_interrupting_set_1_when_set_2_assigned', () => {
+  it('should_advance_immediately_to_set_2_and_resolve_color_when_set_2_assigned', () => {
     window.location.hash = '#/game';
     useGameStore.setState({
       matchId: 't-match-set-1',
@@ -136,12 +136,14 @@ describe('useTournamentStore', () => {
       setNumber: 2,
       setsPerMatch: 2,
       opponentUsername: 'rakip1',
+      player1Id: 'u-other',
+      player2Id: 'u-1',
     });
 
     const gameState = useGameStore.getState();
-    expect(gameState.matchId).toBe('t-match-set-1');
-    expect(gameState.tournamentSetNumber).toBe(1);
-    expect(gameState.nextTournamentMatchId).toBe('t-match-set-2');
+    expect(gameState.matchId).toBe('t-match-set-2');
+    expect(gameState.tournamentSetNumber).toBe(2);
+    expect(gameState.nextTournamentMatchId).toBeNull();
     expect(window.location.hash).toBe('#/game');
   });
 });
