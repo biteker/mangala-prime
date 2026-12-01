@@ -67,17 +67,29 @@ export class EloService {
 
       const p1 = await this.prisma.user.findUnique({
         where: { id: player1Id },
-        include: {
-          matchesAsP1: true,
-          matchesAsP2: true,
+        select: {
+          id: true,
+          eloScore: true,
+          _count: {
+            select: {
+              matchesAsP1: true,
+              matchesAsP2: true,
+            },
+          },
         },
       });
 
       const p2 = await this.prisma.user.findUnique({
         where: { id: player2Id },
-        include: {
-          matchesAsP1: true,
-          matchesAsP2: true,
+        select: {
+          id: true,
+          eloScore: true,
+          _count: {
+            select: {
+              matchesAsP1: true,
+              matchesAsP2: true,
+            },
+          },
         },
       });
 
@@ -89,8 +101,8 @@ export class EloService {
       }
 
       // Toplam maç sayıları
-      const p1TotalMatches = p1.matchesAsP1.length + p1.matchesAsP2.length;
-      const p2TotalMatches = p2.matchesAsP1.length + p2.matchesAsP2.length;
+      const p1TotalMatches = p1._count.matchesAsP1 + p1._count.matchesAsP2;
+      const p2TotalMatches = p2._count.matchesAsP1 + p2._count.matchesAsP2;
 
       let p1Delta = 0;
       let p2Delta = 0;
@@ -98,13 +110,16 @@ export class EloService {
 
       // Maç sonucuna göre ELO değişim hesabı
       if (match.isFriendly) {
-        // Friendly (aynı IP) maçlarda ELO değişmez
+        // Friendly (aynı IP / turnuva) maçlarda ELO değişmez
         p1Delta = 0;
         p2Delta = 0;
-        if (result === 'p1_win' || result === 'p1_forfeit')
+        if (result === 'p1_win' || result === 'p2_forfeit') {
           winnerId = player1Id;
-        else if (result === 'p2_win' || result === 'p2_forfeit')
+        } else if (result === 'p2_win' || result === 'p1_forfeit') {
           winnerId = player2Id;
+        } else {
+          winnerId = null;
+        }
       } else if (result === 'p1_forfeit') {
         p1Delta = -15;
         p2Delta = 15;

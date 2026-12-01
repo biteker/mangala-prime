@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { io, Socket } from 'socket.io-client';
 import { useAuthStore } from './auth.store';
+import { apiClient } from '../lib/api-client';
 import { GameEndReason, applyMove, createInitialBoard } from '@mangala/shared';
 import type {
   BoardState,
@@ -16,6 +17,7 @@ import type {
   GameRematchDeclinedPayload,
   GameRematchStartPayload,
   GameTournamentNextSetPayload,
+  ClientDiagnosticPayload,
 } from '@mangala/shared';
 import { chooseBotMove, type BotLevel } from '../lib/bot-engine';
 
@@ -71,6 +73,7 @@ interface GameState {
   mode: GameMode;
   botLevel: BotLevel;
   lastMoveInfo: LastOfflineMoveInfo | null;
+  serverSeq: number;
   rematchState: RematchStatus;
   rematchExpiresAt: number | null;
   tournamentId: string | null;
@@ -84,6 +87,7 @@ interface GameState {
   reconnectGame: () => void;
   toggleChat: (enabled: boolean) => void;
   sendChatMessage: (message: string, type: 'text' | 'preset') => void;
+  sendClientDiagnostic: (payload: ClientDiagnosticPayload) => void;
   setMatchDetails: (details: { opponentUsername: string; opponentElo: number; yourColor: Player }) => void;
   abandonGame: () => void;
   startLocalGame: () => void;
@@ -115,6 +119,18 @@ const getBotDisplayInfo = (level: BotLevel): { name: string; elo: number } => {
     case 'hard':
       return { name: '🤖 Yapay Zeka (Zor)', elo: 1600 };
   }
+};
+
+const resolveYourColor = (
+  player1Id: string | undefined,
+  player2Id: string | undefined,
+  fallback: Player | null,
+): Player | null => {
+  const userId = useAuthStore.getState().user?.id;
+  if (!userId) return fallback;
+  if (player1Id === userId) return 0;
+  if (player2Id === userId) return 1;
+  return fallback;
 };
 
 const runTimer = (
@@ -162,16 +178,45 @@ export const useGameStore = create<GameState>((set, get) => ({
   tournamentSetsPerMatch: null,
   nextTournamentMatchId: null,
   lastMoveInfo: null,
+  serverSeq: 0,
   rematchState: 'idle',
   rematchExpiresAt: null,
 
   connectGame: (matchId: string) => {
     const state = get();
-    // Socket varsa ve aynı maç için kurulduysa yeniden bağlanma sinyali gönder ve dön
-    if (state.socket && state.matchId === matchId) {
-      if (state.socket.connected) {
-        state.socket.emit('game:reconnect', { matchId });
+    const isSwitchingMatch = state.matchId !== null && state.matchId !== matchId;
+    const isAdvancingToNextSet = state.nextTournamentMatchId === matchId;
+
+    // Kalıcı soket: zaten bağlıysa soketi kapatmadan yeni matchId için yeniden bağlan
+    if (state.socket && state.socket.connected) {
+      if (isSwitchingMatch) {
+        clearTimers();
+        set({
+          matchId,
+          mode: 'online',
+          isLocalPvP: false,
+          board: createInitialBoard(),
+          currentPlayerId: null,
+          serverSeq: 0,
+          lastMoveInfo: null,
+          gameError: null,
+          gameOverDetails: null,
+          disconnectedPlayerId: null,
+          reconnectWindowSecs: null,
+          rematchState: 'idle',
+          rematchExpiresAt: null,
+          nextTournamentMatchId: null,
+          ...(isAdvancingToNextSet
+            ? {
+                tournamentSetNumber:
+                  state.tournamentSetNumber !== null
+                    ? state.tournamentSetNumber + 1
+                    : 2,
+              }
+            : {}),
+        });
       }
+      state.socket.emit('game:reconnect', { matchId });
       return;
     }
 
@@ -194,23 +239,20 @@ export const useGameStore = create<GameState>((set, get) => ({
 
     const newSocket = io(`${socketUrl}/game`, {
       auth: { token },
-      transports: ['websocket'],
+      transports: ['websocket', 'polling'],
     });
-
-    const isSwitchingMatch = state.matchId !== null && state.matchId !== matchId;
-    const isAdvancingToNextSet = state.nextTournamentMatchId === matchId;
 
     set({
       socket: newSocket,
       matchId,
       mode: 'online',
       isLocalPvP: false,
-      board: [4, 4, 4, 4, 4, 4, 0, 4, 4, 4, 4, 4, 4, 0],
+      board: createInitialBoard(),
       currentPlayerId: null,
       nextTournamentMatchId: null,
+      serverSeq: 0,
       ...(isSwitchingMatch
         ? {
-            yourColor: null,
             opponentUsername: null,
             opponentElo: null,
             ...(isAdvancingToNextSet
@@ -221,6 +263,7 @@ export const useGameStore = create<GameState>((set, get) => ({
                       : 2,
                 }
               : {
+                  yourColor: null,
                   tournamentId: null,
                   tournamentSetNumber: null,
                   tournamentSetsPerMatch: null,
@@ -236,11 +279,61 @@ export const useGameStore = create<GameState>((set, get) => ({
       rematchExpiresAt: null,
     });
 
+    let authRetryInFlight = false;
+    let hasRetriedAuth = false;
+
+    const tryRefreshAndReconnect = async (reason: string): Promise<void> => {
+      if (authRetryInFlight || hasRetriedAuth) {
+        return;
+      }
+      authRetryInFlight = true;
+      hasRetriedAuth = true;
+      try {
+        await useAuthStore.getState().restoreSession();
+        const refreshedToken = useAuthStore.getState().accessToken;
+        if (refreshedToken) {
+          newSocket.auth = { token: refreshedToken };
+          newSocket.connect();
+        } else {
+          void apiClient
+            .post('/diagnostics/client-log', {
+              event: 'WS_JWT_REFRESH_FAILED',
+              level: 'ERROR',
+              message: `WebSocket yenileme başarısız: ${reason}`,
+              matchId: get().matchId,
+            })
+            .catch(() => {});
+        }
+      } catch {
+        void apiClient
+          .post('/diagnostics/client-log', {
+            event: 'WS_JWT_REFRESH_FAILED',
+            level: 'ERROR',
+            message: `WebSocket oturum yenileme hatası: ${reason}`,
+            matchId: get().matchId,
+          })
+          .catch(() => {});
+      } finally {
+        authRetryInFlight = false;
+      }
+    };
+
     // Soket (yeniden) bağlandığında mevcut oda durumunu sunucudan talep et
     newSocket.on('connect', () => {
+      hasRetriedAuth = false;
       const currentState = get();
       if (currentState.matchId) {
         newSocket.emit('game:reconnect', { matchId: currentState.matchId });
+      }
+    });
+
+    newSocket.on('connect_error', (err: Error) => {
+      void tryRefreshAndReconnect(err?.message ?? 'connect_error');
+    });
+
+    newSocket.on('disconnect', (reason: string) => {
+      if (reason === 'io server disconnect') {
+        void tryRefreshAndReconnect(reason);
       }
     });
 
@@ -249,11 +342,50 @@ export const useGameStore = create<GameState>((set, get) => ({
     };
 
     newSocket.on('game:state_update', (payload: GameStateUpdatePayload) => {
+      const currentState = get();
+      if (
+        payload.matchId &&
+        currentState.matchId &&
+        payload.matchId !== currentState.matchId
+      ) {
+        return;
+      }
+
+      const resolvedColor = resolveYourColor(
+        payload.player1Id,
+        payload.player2Id,
+        currentState.yourColor,
+      );
+      const nextSeq =
+        typeof payload.seq === 'number' ? payload.seq : currentState.serverSeq;
+      const hasNewMove =
+        typeof payload.seq === 'number' &&
+        payload.seq > currentState.serverSeq &&
+        payload.lastMove !== null &&
+        payload.lastMove !== undefined;
+
       set({
         board: payload.board,
         currentPlayerId: payload.nextPlayerId,
+        yourColor: resolvedColor,
         disconnectedPlayerId: null,
         reconnectWindowSecs: null,
+        ...(hasNewMove && payload.lastMove
+          ? {
+              serverSeq: nextSeq,
+              lastMoveInfo: {
+                pitIndex: payload.lastMove.pitIndex,
+                stoneCount: payload.lastMove.stoneCount,
+                player: payload.lastMove.player,
+                extraTurn: payload.lastMove.extraTurn,
+                capturedPits: payload.lastMove.capturedPits,
+                nextBoard: [...payload.board],
+                seq: nextSeq,
+              },
+            }
+          : {
+              serverSeq: Math.max(currentState.serverSeq, nextSeq),
+            }),
       });
       startClientTimer(payload.turnTimeLeft);
     });
@@ -274,12 +406,22 @@ export const useGameStore = create<GameState>((set, get) => ({
       if (payload.tournamentId && typeof window !== 'undefined') {
         window.localStorage.setItem('activeTournamentId', payload.tournamentId);
       }
+      const resolvedColor =
+        payload.yourColor !== undefined
+          ? payload.yourColor
+          : resolveYourColor(
+              payload.player1Id,
+              payload.player2Id,
+              currentState.yourColor,
+            );
+
       set({
         board: payload.board,
         currentPlayerId: payload.nextPlayerId,
         opponentUsername: payload.opponentUsername,
-        // yourColor sunucudan geliyorsa güncelle, yoksa mevcut değeri koru
-        yourColor: payload.yourColor !== undefined ? payload.yourColor : currentState.yourColor,
+        yourColor: resolvedColor,
+        serverSeq: typeof payload.seq === 'number' ? payload.seq : 0,
+        lastMoveInfo: null,
         tournamentId: payload.tournamentId ?? currentState.tournamentId,
         tournamentSetNumber:
           payload.setNumber ?? currentState.tournamentSetNumber,
@@ -295,14 +437,24 @@ export const useGameStore = create<GameState>((set, get) => ({
       'game:tournament_next_set',
       (payload: GameTournamentNextSetPayload) => {
         const currentState = get();
+        if (currentState.matchId === payload.newMatchId) {
+          return;
+        }
         if (currentState.matchId && payload.oldMatchId !== currentState.matchId) {
           return;
         }
+        const resolvedColor = resolveYourColor(
+          payload.player1Id,
+          payload.player2Id,
+          currentState.yourColor,
+        );
+        get().connectGame(payload.newMatchId);
         set({
           tournamentId: payload.tournamentId,
-          tournamentSetNumber: currentState.tournamentSetNumber ?? 1,
+          tournamentSetNumber: payload.setNumber,
           tournamentSetsPerMatch: payload.setsPerMatch,
-          nextTournamentMatchId: payload.newMatchId,
+          yourColor: resolvedColor,
+          nextTournamentMatchId: null,
         });
       },
     );
@@ -366,6 +518,7 @@ export const useGameStore = create<GameState>((set, get) => ({
         gameOverDetails: null,
         gameError: null,
         lastMoveInfo: null,
+        serverSeq: 0,
         rematchState: 'idle',
         rematchExpiresAt: null,
       });
@@ -403,6 +556,7 @@ export const useGameStore = create<GameState>((set, get) => ({
       tournamentSetsPerMatch: null,
       nextTournamentMatchId: null,
       lastMoveInfo: null,
+      serverSeq: 0,
       rematchState: 'idle',
       rematchExpiresAt: null,
     });
@@ -622,6 +776,15 @@ export const useGameStore = create<GameState>((set, get) => ({
         ],
       }));
     }
+  },
+
+  sendClientDiagnostic: (payload: ClientDiagnosticPayload) => {
+    const { socket } = get();
+    if (socket && socket.connected) {
+      socket.emit('game:client_diagnostic', payload);
+      return;
+    }
+    void apiClient.post('/diagnostics/client-log', payload).catch(() => {});
   },
 
   setMatchDetails: (details) => {

@@ -65,6 +65,26 @@ export class LobbyService implements OnModuleInit {
     this.tournamentService?.registerOnPlayersLocked((userIds: string[]) => {
       this.evictPlayersForTournament(userIds);
     });
+    this.gameService.registerOnMatchFinished((matchId: string) => {
+      const finished = this.gameService.getFinishedMatch(matchId);
+      if (!finished) {
+        return;
+      }
+      for (const uid of [finished.player1Id, finished.player2Id]) {
+        const user = this.onlineUsers.get(uid);
+        if (user && user.status === 'playing') {
+          user.status = 'lobby';
+          if (this.server) {
+            this.server.emit('lobby:user_status', {
+              userId: user.userId,
+              status: 'lobby',
+              username: user.username,
+              elo: user.elo,
+            });
+          }
+        }
+      }
+    });
   }
 
   evictPlayersForTournament(userIds: string[]): void {

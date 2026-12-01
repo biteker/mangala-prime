@@ -161,9 +161,14 @@ export class TournamentController {
   @Roles('TEACHER', 'ADMIN')
   async exportCsv(
     @Param('id') id: string,
+    @Req() req: AuthenticatedRequest,
     @Res() res: express.Response,
   ): Promise<void> {
-    const csv = await this.tournamentService.exportStandingsCsv(id);
+    const csv = await this.tournamentService.exportStandingsCsv(
+      id,
+      req.user?.id ?? '',
+      req.user?.role ?? 'STUDENT',
+    );
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader(
       'Content-Disposition',

@@ -9,12 +9,14 @@ import type {
   AdminResetEloResult,
   TournamentSummary,
   UserRole,
+  AdminLogsResponse,
+  SystemLogEntry,
 } from '@mangala/shared';
 import { apiClient } from '../lib/api-client';
 import { useAuthStore } from '../stores/auth.store';
 import { useRouter } from '../lib/router';
 
-type AdminTab = 'school-ips' | 'users' | 'tournaments' | 'settings';
+type AdminTab = 'school-ips' | 'users' | 'tournaments' | 'logs' | 'settings';
 
 export function AdminPage(): React.JSX.Element {
   const { navigate } = useRouter();
@@ -61,6 +63,14 @@ export function AdminPage(): React.JSX.Element {
   const [dailyLimitInput, setDailyLimitInput] = useState<string>('3');
   const [turnLimitInput, setTurnLimitInput] = useState<string>('59');
 
+  // System logs state
+  const [logs, setLogs] = useState<SystemLogEntry[]>([]);
+  const [totalBufferedLogs, setTotalBufferedLogs] = useState<number>(0);
+  const [logLevelFilter, setLogLevelFilter] = useState<'ALL' | 'WARN' | 'ERROR'>('ALL');
+  const [logSearch, setLogSearch] = useState<string>('');
+  const [isLoadingLogs, setIsLoadingLogs] = useState<boolean>(false);
+  const [expandedLogId, setExpandedLogId] = useState<string | null>(null);
+
   const clearAlerts = (): void => {
     setStatusMessage(null);
     setErrorMessage(null);
@@ -105,6 +115,47 @@ export function AdminPage(): React.JSX.Element {
       setErrorMessage('Turnuva listesi yüklenemedi.');
     }
   }, []);
+
+  const loadLogs = useCallback(
+    async (
+      levelOverride?: 'ALL' | 'WARN' | 'ERROR',
+      searchOverride?: string,
+    ): Promise<void> => {
+      setIsLoadingLogs(true);
+      try {
+        const effectiveLevel = levelOverride ?? logLevelFilter;
+        const effectiveSearch = searchOverride ?? logSearch;
+        const params: Record<string, string> = { limit: '200' };
+        if (effectiveLevel !== 'ALL') params.level = effectiveLevel;
+        if (effectiveSearch.trim().length > 0) {
+          params.search = effectiveSearch.trim();
+        }
+        const res = await apiClient.get<never, AdminLogsResponse>('/admin/logs', {
+          params,
+        });
+        setLogs(res.items);
+        setTotalBufferedLogs(res.totalBuffered);
+      } catch {
+        setErrorMessage('Sistem logları yüklenemedi.');
+      } finally {
+        setIsLoadingLogs(false);
+      }
+    },
+    [logLevelFilter, logSearch],
+  );
+
+  const handleClearLogs = async (): Promise<void> => {
+    clearAlerts();
+    try {
+      const res = await apiClient.delete<never, { cleared: number }>('/admin/logs');
+      setLogs([]);
+      setTotalBufferedLogs(0);
+      setExpandedLogId(null);
+      setStatusMessage(`${res.cleared} log kaydı bellekten temizlendi.`);
+    } catch {
+      setErrorMessage('Loglar temizlenemedi.');
+    }
+  };
 
   useEffect(() => {
     if (!user || user.role !== 'ADMIN') {
@@ -432,6 +483,17 @@ export function AdminPage(): React.JSX.Element {
           }}
         >
           🏆 Turnuvalar ({tournaments.length})
+        </button>
+        <button
+          type="button"
+          className={`admin-tab-btn ${activeTab === 'logs' ? 'active' : ''}`}
+          onClick={(): void => {
+            clearAlerts();
+            setActiveTab('logs');
+            void loadLogs();
+          }}
+        >
+          📋 Sistem Logları ({totalBufferedLogs})
         </button>
         <button
           type="button"
@@ -905,6 +967,149 @@ export function AdminPage(): React.JSX.Element {
               Ayarları Kaydet
             </button>
           </form>
+        </div>
+      )}
+
+      {activeTab === 'logs' && (
+        <div className="admin-section">
+          <div className="admin-search-bar" style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' }}>
+            <select
+              className="form-input"
+              style={{ maxWidth: '160px' }}
+              value={logLevelFilter}
+              onChange={(e): void => {
+                const nextLevel = e.target.value as 'ALL' | 'WARN' | 'ERROR';
+                setLogLevelFilter(nextLevel);
+                void loadLogs(nextLevel, logSearch);
+              }}
+            >
+              <option value="ALL">Tümü (WARN + ERROR)</option>
+              <option value="WARN">WARN</option>
+              <option value="ERROR">ERROR</option>
+            </select>
+            <input
+              type="text"
+              className="form-input"
+              style={{ flex: 1, minWidth: '200px' }}
+              placeholder="matchId, userId, event veya mesaj ara..."
+              value={logSearch}
+              onChange={(e): void => setLogSearch(e.target.value)}
+              onKeyDown={(e): void => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void loadLogs();
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={(): void => {
+                void loadLogs();
+              }}
+              disabled={isLoadingLogs}
+            >
+              {isLoadingLogs ? 'Yükleniyor...' : 'Yenile'}
+            </button>
+            <button
+              type="button"
+              className="btn-danger"
+              onClick={(): void => {
+                void handleClearLogs();
+              }}
+            >
+              Logları Temizle
+            </button>
+          </div>
+
+          {logs.length === 0 ? (
+            <p className="admin-empty-text">
+              Bellekte eşleşen WARN/ERROR kaydı bulunmuyor (Toplam tampon: {totalBufferedLogs}/200).
+            </p>
+          ) : (
+            <div className="admin-table-wrapper">
+              <table className="admin-table">
+                <thead>
+                  <tr>
+                    <th>Zaman</th>
+                    <th>Seviye</th>
+                    <th>Olay</th>
+                    <th>Bağlam</th>
+                    <th>Mesaj</th>
+                    <th>Detay</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {logs.map((entry) => {
+                    const isExpanded = expandedLogId === entry.id;
+                    const contextTags = [
+                      entry.context,
+                      entry.matchId ? `match:${entry.matchId}` : null,
+                      entry.tournamentId ? `tourn:${entry.tournamentId}` : null,
+                      entry.userId ? `user:${entry.userId}` : null,
+                      entry.errorCode ? `code:${entry.errorCode}` : null,
+                    ].filter((v): v is string => Boolean(v));
+                    const hasDetails = Boolean(entry.metadata || entry.stack);
+
+                    return (
+                      <React.Fragment key={entry.id}>
+                        <tr>
+                          <td>{new Date(entry.timestamp).toLocaleString('tr-TR')}</td>
+                          <td>
+                            <span
+                              className={`admin-badge ${
+                                entry.level === 'ERROR'
+                                  ? 'admin-badge-danger'
+                                  : 'admin-badge-muted'
+                              }`}
+                            >
+                              {entry.level}
+                            </span>
+                          </td>
+                          <td>
+                            <code>{entry.event}</code>
+                          </td>
+                          <td>{contextTags.join(' | ')}</td>
+                          <td>{entry.message}</td>
+                          <td>
+                            {hasDetails ? (
+                              <button
+                                type="button"
+                                className="theme-toggle-btn"
+                                onClick={(): void =>
+                                  setExpandedLogId(isExpanded ? null : entry.id)
+                                }
+                              >
+                                {isExpanded ? 'Gizle' : 'Göster'}
+                              </button>
+                            ) : (
+                              '—'
+                            )}
+                          </td>
+                        </tr>
+                        {isExpanded && hasDetails && (
+                          <tr>
+                            <td colSpan={6}>
+                              <pre style={{ margin: 0, whiteSpace: 'pre-wrap', fontSize: '12px' }}>
+                                {JSON.stringify(
+                                  {
+                                    metadata: entry.metadata,
+                                    stack: entry.stack,
+                                  },
+                                  null,
+                                  2,
+                                )}
+                              </pre>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
     </div>

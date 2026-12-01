@@ -1,4 +1,4 @@
-import { BadRequestException, UseFilters } from '@nestjs/common';
+import { BadRequestException, Optional, UseFilters } from '@nestjs/common';
 import {
   WebSocketGateway,
   WebSocketServer,
@@ -20,6 +20,8 @@ import type {
   LobbyInviteResponsePayload,
 } from '@mangala/shared';
 import { SlidingWindowLimiter } from '../common/guards/sliding-window-limiter';
+import { SchoolIpCacheService } from '../common/guards/school-ip-cache.service';
+import { AppLoggerService } from '../common/logger/app-logger.service';
 import { WsExceptionFilter } from '../common/filters/ws-exception.filter';
 
 interface LobbySocketData {
@@ -35,7 +37,7 @@ export type AuthenticatedLobbySocket = Socket<
   LobbySocketData
 >;
 
-@UseFilters(new WsExceptionFilter())
+@UseFilters(WsExceptionFilter)
 @WebSocketGateway({ namespace: '/lobby' })
 export class LobbyGateway
   implements OnGatewayConnection, OnGatewayDisconnect, OnGatewayInit
@@ -44,10 +46,16 @@ export class LobbyGateway
   server!: Server;
 
   private readonly connectionLimiter = new SlidingWindowLimiter(120, 60_000);
+  private readonly schoolConnectionLimiter = new SlidingWindowLimiter(
+    1200,
+    60_000,
+  );
 
   constructor(
     private readonly lobbyService: LobbyService,
     private readonly jwtService: JwtService,
+    @Optional() private readonly appLogger?: AppLoggerService,
+    @Optional() private readonly schoolIpCache?: SchoolIpCacheService,
   ) {}
 
   afterInit(server: Server): void {
@@ -95,13 +103,27 @@ export class LobbyGateway
   async handleConnection(client: AuthenticatedLobbySocket): Promise<void> {
     try {
       const ip = this.extractClientIp(client);
-      if (!this.connectionLimiter.tryConsume(ip)) {
+      const isSchoolIp = await this.schoolIpCache?.isTrustedSchoolIp(ip);
+      const limiter = isSchoolIp
+        ? this.schoolConnectionLimiter
+        : this.connectionLimiter;
+      if (!limiter.tryConsume(ip)) {
+        this.appLogger?.warn(
+          'WS_CONNECTION_RATE_LIMITED',
+          'Lobby WS bağlantı limiti aşıldı',
+          { context: 'LobbyGateway', socketId: client.id, ip },
+        );
         client.disconnect(true);
         return;
       }
 
       const token = this.extractHandshakeToken(client);
       if (!token) {
+        this.appLogger?.warn('WS_AUTH_REJECTED', 'Lobby missing WS token', {
+          context: 'LobbyGateway',
+          socketId: client.id,
+          ip,
+        });
         client.disconnect(true);
         return;
       }

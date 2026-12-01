@@ -105,7 +105,7 @@ describe('GameService', () => {
       const room = service.getRoom(matchId)!;
       room.player1SocketId = 'socket-p1';
 
-      const validation = await service.validateMove('socket-p1', {
+      const validation = await service.validateMove(p1Id, 'socket-p1', {
         matchId,
         pitIndex: 2,
       });
@@ -113,7 +113,7 @@ describe('GameService', () => {
     });
 
     it('should_return_invalid_if_room_does_not_exist', async () => {
-      const validation = await service.validateMove('socket-p1', {
+      const validation = await service.validateMove(p1Id, 'socket-p1', {
         matchId: 'wrong-match',
         pitIndex: 2,
       });
@@ -122,10 +122,14 @@ describe('GameService', () => {
     });
 
     it('should_return_invalid_if_player_not_in_match', async () => {
-      const validation = await service.validateMove('socket-outsider', {
-        matchId,
-        pitIndex: 2,
-      });
+      const validation = await service.validateMove(
+        'outsider-user',
+        'socket-outsider',
+        {
+          matchId,
+          pitIndex: 2,
+        },
+      );
       expect(validation.valid).toBe(false);
       expect(validation.reason).toBe('Bu maçta oyuncu değilsiniz.');
     });
@@ -136,7 +140,7 @@ describe('GameService', () => {
       room.player2SocketId = 'socket-p2';
       room.currentPlayer = 1; // It is P2's turn
 
-      const validation = await service.validateMove('socket-p1', {
+      const validation = await service.validateMove(p1Id, 'socket-p1', {
         matchId,
         pitIndex: 2,
       });
@@ -149,7 +153,7 @@ describe('GameService', () => {
       room.player1SocketId = 'socket-p1';
 
       // Player 1 can only move from index 0 to 5
-      const validation = await service.validateMove('socket-p1', {
+      const validation = await service.validateMove(p1Id, 'socket-p1', {
         matchId,
         pitIndex: 8,
       });
@@ -164,7 +168,7 @@ describe('GameService', () => {
       room.player1SocketId = 'socket-p1';
       room.board[2] = 0; // Empty pit
 
-      const validation = await service.validateMove('socket-p1', {
+      const validation = await service.validateMove(p1Id, 'socket-p1', {
         matchId,
         pitIndex: 2,
       });
@@ -553,6 +557,107 @@ describe('GameService', () => {
       await expect(service.offerRematch(matchId, p1Id)).rejects.toThrow(
         BadRequestException,
       );
+    });
+  });
+
+  describe('T-30 security, atomicity, timer units and disconnect hook', () => {
+    const matchId = 'match-t30';
+    const p1Id = 'player-1';
+    const p2Id = 'player-2';
+
+    beforeEach(async () => {
+      mockPrisma.user.findUnique
+        .mockResolvedValueOnce({ id: p1Id, username: 'user1' })
+        .mockResolvedValueOnce({ id: p2Id, username: 'user2' });
+      await service.initializeGame(matchId, p1Id, p2Id);
+    });
+
+    it('should_validate_move_by_userId_and_sync_socket_id_on_mismatch', async () => {
+      const room = service.getRoom(matchId)!;
+      room.player1SocketId = 'old-socket-p1';
+
+      const validation = await service.validateMove(p1Id, 'new-socket-p1', {
+        matchId,
+        pitIndex: 1,
+      });
+
+      expect(validation.valid).toBe(true);
+      expect(room.player1SocketId).toBe('new-socket-p1');
+    });
+
+    it('should_update_board_and_seq_atomically_before_awaiting_move_history', async () => {
+      const room = service.getRoom(matchId)!;
+      room.player1SocketId = 'socket-p1';
+      room.player2SocketId = 'socket-p2';
+
+      mockGameEngine.processMove.mockReturnValueOnce({
+        newBoard: [4, 4, 4, 1, 5, 5, 1, 4, 4, 4, 4, 4, 4, 0],
+        nextPlayer: 0,
+        extraTurn: true,
+        gameOver: false,
+      });
+
+      let seqDuringDbWrite = -1;
+      let currentPlayerDuringDbWrite = -1;
+      mockPrisma.moveHistory.create.mockImplementationOnce(() => {
+        seqDuringDbWrite = room.seq;
+        currentPlayerDuringDbWrite = room.currentPlayer;
+        return Promise.resolve({});
+      });
+
+      const result = await service.processMove({ matchId, pitIndex: 3 });
+
+      expect(seqDuringDbWrite).toBe(1);
+      expect(currentPlayerDuringDbWrite).toBe(0);
+      expect(result.seq).toBe(1);
+      expect(result.lastMove).toEqual({
+        pitIndex: 3,
+        stoneCount: 4,
+        player: 0,
+        extraTurn: true,
+      });
+    });
+
+    it('should_reject_handleAbandon_from_third_party_with_INVALID_PLAYER', async () => {
+      await expect(
+        service.handleAbandon(matchId, 'outsider-user'),
+      ).rejects.toThrow(BadRequestException);
+      expect(service.getRoom(matchId)).toBeDefined();
+    });
+
+    it('should_store_turnTimeLeft_in_seconds_on_freezeTurnTimer', async () => {
+      const room = service.getRoom(matchId)!;
+      room.player1SocketId = 'socket-p1';
+      room.turnExpiresAt = Date.now() + 42_000;
+
+      await service.handlePlayerDisconnect('socket-p1');
+
+      expect(room.turnTimeLeft).toBeGreaterThanOrEqual(41);
+      expect(room.turnTimeLeft).toBeLessThanOrEqual(42);
+    });
+
+    it('should_notify_match_finished_on_disconnect_timeout', async () => {
+      jest.useFakeTimers();
+      try {
+        const listener = jest.fn().mockResolvedValue(undefined);
+        service.registerOnMatchFinished(listener);
+
+        const room = service.getRoom(matchId)!;
+        room.player1SocketId = 'socket-p1';
+        room.player2SocketId = 'socket-p2';
+        mockEloService.updateEloScores.mockResolvedValueOnce({
+          p1EloChange: -15,
+          p2EloChange: 15,
+        });
+
+        await service.handlePlayerDisconnect('socket-p1');
+        await jest.advanceTimersByTimeAsync(60_000);
+
+        expect(listener).toHaveBeenCalledWith(matchId, p2Id);
+        expect(service.getRoom(matchId)).toBeUndefined();
+      } finally {
+        jest.useRealTimers();
+      }
     });
   });
 });

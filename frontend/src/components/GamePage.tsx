@@ -97,6 +97,7 @@ export function GamePage(): React.JSX.Element {
     disconnectGame,
     makeMove,
     sendChatMessage,
+    sendClientDiagnostic,
     toggleChat,
     abandonGame,
     offerRematch,
@@ -128,6 +129,7 @@ export function GamePage(): React.JSX.Element {
     lastMove: LastMoveDetails | null;
   }>({ board, lastMove: null });
   const [isAnimating, setIsAnimating] = useState(false);
+  const [forceSyncNonce, setForceSyncNonce] = useState(0);
   const [showForfeitConfirm, setShowForfeitConfirm] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [rematchTick, setRematchTick] = useState<number>(() => Date.now());
@@ -145,16 +147,29 @@ export function GamePage(): React.JSX.Element {
     [navigate, disconnectGame],
   );
 
-  // Turnuva 2. set otomatik geçişi (5 sn)
+  // 6.5 Saniyelik Yedek Kurtarma (Wi-Fi dalgalanması nedeniyle 5. sn WS olayı kaçırılırsa)
   useEffect(() => {
-    if (!showGameOverModal || !nextTournamentMatchId) {
+    if (!showGameOverModal || !isWaitingForSet2) {
       return;
     }
     const timer = setTimeout(() => {
-      connectGame(nextTournamentMatchId);
-    }, 5000);
+      void useTournamentStore
+        .getState()
+        .refreshMyActiveStatus()
+        .then(() => {
+          const tState = useTournamentStore.getState();
+          const gState = useGameStore.getState();
+          if (
+            tState.hasActiveTournamentMatch &&
+            tState.activeMatchId &&
+            tState.activeMatchId !== gState.matchId
+          ) {
+            tState.enterActiveMatch();
+          }
+        });
+    }, 6500);
     return () => clearTimeout(timer);
-  }, [showGameOverModal, nextTournamentMatchId, connectGame]);
+  }, [showGameOverModal, isWaitingForSet2]);
 
   // Turnuva tur maçı bitiminde Turnuva Salonuna otomatik dönüş (8 sn)
   useEffect(() => {
@@ -256,25 +271,22 @@ export function GamePage(): React.JSX.Element {
       console.warn('Fullscreen error:', err);
     }
   };
-  // Store'daki board güncellemelerini dinleyip animasyon adımlarını belirler
+  // Store'daki kesin hamle bilgisi (lastMoveInfo + seq) üzerinden animasyon adımlarını belirler
   useEffect(() => {
     const unsubscribe = useGameStore.subscribe((nextState, prevState) => {
-      if (nextState.board === prevState.board) {
+      if (
+        nextState.board === prevState.board &&
+        nextState.lastMoveInfo === prevState.lastMoveInfo &&
+        nextState.matchId === prevState.matchId
+      ) {
         return;
       }
 
-      const prevBoard = prevState.board;
       const nextBoard = nextState.board;
-      const prevPlayerId = prevState.currentPlayerId;
 
-      const prevTotal = prevBoard.reduce((a, b) => a + b, 0);
-      const nextTotal = nextBoard.reduce((a, b) => a + b, 0);
-
-      // Eşleşme başlangıcı, rövanş sıfırlaması, reconnect veya geçersiz durumlarda animasyon oynatmadan direkt eşitle
       if (
-        prevTotal !== nextTotal ||
-        prevTotal === 0 ||
         nextState.matchId !== prevState.matchId ||
+        nextState.lastMoveInfo === null ||
         (prevState.gameOverDetails !== null && nextState.gameOverDetails === null)
       ) {
         setIsAnimating(false);
@@ -282,19 +294,17 @@ export function GamePage(): React.JSX.Element {
         return;
       }
 
-      // Yerel PvP ve Bot modlarında store'dan gelen kesin hamle bilgisini kullan
-      if (
-        nextState.lastMoveInfo &&
-        nextState.lastMoveInfo !== prevState.lastMoveInfo
-      ) {
+      if (nextState.lastMoveInfo.seq !== prevState.lastMoveInfo?.seq) {
         const steps = calculateAnimationSteps(
           nextState.lastMoveInfo.pitIndex,
           nextState.lastMoveInfo.stoneCount,
         );
         if (steps.length === 0) {
+          setIsAnimating(false);
           setBoardData({ board: nextBoard, lastMove: null });
           return;
         }
+
         setIsAnimating(true);
         setBoardData({
           board: nextBoard,
@@ -304,67 +314,43 @@ export function GamePage(): React.JSX.Element {
             nextState: nextBoard,
           },
         });
-        return;
       }
-
-      // Online modda taş kaybeden kuyuyu tespit et
-      const p1PitsLosing: number[] = [];
-      const p2PitsLosing: number[] = [];
-      for (let i = 0; i < 6; i++) {
-        if (nextBoard[i] < prevBoard[i]) {
-          p1PitsLosing.push(i);
-        }
-      }
-      for (let i = 7; i < 13; i++) {
-        if (nextBoard[i] < prevBoard[i]) {
-          p2PitsLosing.push(i);
-        }
-      }
-
-      let lastMovePit = -1;
-      if (p1PitsLosing.length > 0 && p2PitsLosing.length === 0) {
-        lastMovePit = p1PitsLosing[0];
-      } else if (p2PitsLosing.length > 0 && p1PitsLosing.length === 0) {
-        lastMovePit = p2PitsLosing[0];
-      } else if (p1PitsLosing.length > 0 && p2PitsLosing.length > 0) {
-        const wasP1Move =
-          nextState.mode === 'bot' || nextState.isLocalPvP
-            ? prevPlayerId === 'p1'
-            : currentUser
-              ? (nextState.yourColor === 0
-                  ? prevPlayerId === currentUser.id
-                  : prevPlayerId !== currentUser.id)
-              : true;
-
-        lastMovePit = wasP1Move ? p1PitsLosing[0] : p2PitsLosing[0];
-      }
-
-      if (lastMovePit === -1) {
-        setBoardData({ board: nextBoard, lastMove: null });
-        return;
-      }
-
-      const startStones = prevBoard[lastMovePit];
-      const steps = calculateAnimationSteps(lastMovePit, startStones);
-
-      if (steps.length === 0) {
-        setBoardData({ board: nextBoard, lastMove: null });
-        return;
-      }
-
-      setIsAnimating(true);
-      setBoardData({
-        board: nextBoard,
-        lastMove: {
-          startPit: lastMovePit,
-          steps,
-          nextState: nextBoard,
-        },
-      });
     });
 
     return unsubscribe;
-  }, [currentUser]);
+  }, []);
+
+  // Dinamik Animasyon Watchdog (Uzun hamleleri kesmeden takılı kilitleri çözer)
+  useEffect(() => {
+    if (!isAnimating) {
+      return;
+    }
+    const stepCount = boardData.lastMove?.steps.length ?? 0;
+    const watchdogMs = Math.max(3500, stepCount * 220 + 1800);
+
+    const timer = setTimeout(() => {
+      const latest = useGameStore.getState();
+      setForceSyncNonce((n) => n + 1);
+      setIsAnimating(false);
+      setBoardData({ board: latest.board, lastMove: null });
+      sendClientDiagnostic({
+        event: 'ANIMATION_WATCHDOG_TIMEOUT',
+        level: 'WARN',
+        message: `Animasyon ${watchdogMs}ms içinde tamamlanmadığı için Watchdog tarafından çözüldü.`,
+        matchId: latest.matchId,
+        tournamentId: latest.tournamentId,
+        setNumber: latest.tournamentSetNumber,
+        yourColor: latest.yourColor,
+        currentPlayerId: latest.currentPlayerId,
+        isAnimating: true,
+        seq: latest.serverSeq,
+        route: '#/game',
+        metadata: { stepCount, watchdogMs },
+      });
+    }, watchdogMs);
+
+    return () => clearTimeout(timer);
+  }, [isAnimating, boardData.lastMove, sendClientDiagnostic]);
 
   const handleAnimationComplete = (): void => {
     setIsAnimating(false);
@@ -812,6 +798,7 @@ export function GamePage(): React.JSX.Element {
             p1Info={p1Info}
             p2Info={p2Info}
             yourColor={yourColor}
+            forceSyncNonce={forceSyncNonce}
             lastMove={boardData.lastMove}
             onPitClicked={handlePitClick}
             onAnimationComplete={handleAnimationComplete}
@@ -944,23 +931,8 @@ export function GamePage(): React.JSX.Element {
               isWaitingForSet2 ? (
                 <div className="rematch-panel" style={{ marginBottom: '12px' }}>
                   <div className="rematch-status-box">
-                    {nextTournamentMatchId
-                      ? '⚔️ 2. Set (Taraf Değişimi) 5 saniye içinde otomatik başlıyor...'
-                      : '⏳ 2. Set masası hazırlanıyor, lütfen bekleyin...'}
+                    ⚔️ 2. Set (Taraf Değişimi) 5 saniye içinde tüm oyuncular için aynı anda başlayacak...
                   </div>
-                  <button
-                    type="button"
-                    className="auth-button rematch-offer-btn"
-                    disabled={!nextTournamentMatchId}
-                    style={{ marginTop: '10px' }}
-                    onClick={(): void => {
-                      if (nextTournamentMatchId) {
-                        connectGame(nextTournamentMatchId);
-                      }
-                    }}
-                  >
-                    ⚔️ Hemen 2. Sete Geç
-                  </button>
                 </div>
               ) : (
                 <div className="rematch-panel" style={{ marginBottom: '12px' }}>

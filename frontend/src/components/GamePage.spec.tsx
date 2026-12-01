@@ -134,14 +134,14 @@ describe('GamePage (Tournament Redirect & Set Transition)', () => {
     expect(useGameStore.getState().matchId).toBeNull();
   });
 
-  it('should_render_set_2_transition_and_not_redirect_after_8s_when_set_1_finishes_in_2_set_match', () => {
+  it('should_render_set_2_synced_wait_message_and_trigger_6_5s_fallback_poll', async () => {
     useGameStore.setState({
       socket: mockSocket as never,
       matchId: 't-match-set-1',
       tournamentId: 't-1',
       tournamentSetNumber: 1,
       tournamentSetsPerMatch: 2,
-      nextTournamentMatchId: 't-match-set-2',
+      nextTournamentMatchId: null,
       yourColor: 0,
       opponentUsername: 'veli',
       opponentElo: 1000,
@@ -159,15 +159,65 @@ describe('GamePage (Tournament Redirect & Set Transition)', () => {
     render(<GamePage />);
 
     expect(
-      screen.getByRole('button', { name: /Hemen 2\. Sete Geç/i }),
+      screen.queryByRole('button', { name: /Hemen 2\. Sete Geç/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/2\. Set \(Taraf Değişimi\) 5 saniye içinde/i),
     ).toBeInTheDocument();
 
-    act(() => {
-      vi.advanceTimersByTime(8000);
+    await act(async () => {
+      vi.advanceTimersByTime(6500);
+      await Promise.resolve();
     });
 
     expect(window.location.hash).toBe('#/game');
-    expect(useGameStore.getState().matchId).toBe('t-match-set-2');
-    expect(useGameStore.getState().tournamentSetNumber).toBe(2);
+  });
+
+  it('should_unlock_stuck_animation_via_dynamic_watchdog_and_emit_diagnostic', () => {
+    mockSocket.connected = true;
+    useGameStore.setState({
+      socket: mockSocket as never,
+      matchId: 't-match-watchdog',
+      yourColor: 0,
+      currentPlayerId: 'u1',
+      opponentUsername: 'veli',
+      opponentElo: 1000,
+      board: [4, 4, 4, 4, 4, 4, 0, 4, 4, 4, 4, 4, 4, 0],
+      serverSeq: 0,
+      lastMoveInfo: null,
+    });
+
+    render(<GamePage />);
+
+    // Simulate seq increase with 4-stone move -> starts animation
+    act(() => {
+      useGameStore.setState({
+        board: [4, 4, 4, 0, 5, 5, 1, 5, 4, 4, 4, 4, 4, 0],
+        serverSeq: 1,
+        lastMoveInfo: {
+          pitIndex: 3,
+          stoneCount: 4,
+          player: 0,
+          extraTurn: true,
+          nextBoard: [4, 4, 4, 0, 5, 5, 1, 5, 4, 4, 4, 4, 4, 0],
+          seq: 1,
+        },
+      });
+    });
+
+    // Advance past dynamic watchdog (max(3500, 4*220+1800) = 3500ms)
+    act(() => {
+      vi.advanceTimersByTime(3600);
+    });
+
+    expect(mockSocket.emit).toHaveBeenCalledWith(
+      'game:client_diagnostic',
+      expect.objectContaining({
+        event: 'ANIMATION_WATCHDOG_TIMEOUT',
+        level: 'WARN',
+        matchId: 't-match-watchdog',
+        seq: 1,
+      }),
+    );
   });
 });
